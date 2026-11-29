@@ -35,6 +35,7 @@ internal sealed class TrayApplication : ApplicationContext
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowSettings(); };
         timer.Tick += async (_, _) => await TickAsync();
         timer.Start();
+        UpdatePriority();
         if (settings.Folders.Count == 0 || loadError != null) ShowSettings();
         if (loadError != null) MessageBox.Show(loadError, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
@@ -42,12 +43,19 @@ internal sealed class TrayApplication : ApplicationContext
     private void ShowSettings()
     {
         if (window == null || window.IsDisposed)
+        {
             window = new SettingsForm(settings, ApplySettings, RequestChange, normalIcon);
+            window.VisibleChanged += (_, _) => UpdatePriority();
+            window.Resize += (_, _) => UpdatePriority();
+        }
+        BackgroundPriority.Update(settingsVisible: true);
         window.UpdateStatus(Status, folders);
         window.Show();
         if (window.WindowState == FormWindowState.Minimized) window.WindowState = FormWindowState.Normal;
         window.Activate();
     }
+
+    private void UpdatePriority() => BackgroundPriority.Update(window is { Visible: true, WindowState: not FormWindowState.Minimized });
 
     private void ApplySettings(Settings updated)
     {
@@ -107,21 +115,34 @@ internal sealed class TrayApplication : ApplicationContext
     {
         using var desktop = new DesktopWallpaper();
         var monitors = desktop.Monitors();
-        var images = folders.SelectMany(f => f.Images).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (monitors.Count == 0) { Status = "No active monitors found. Retrying automatically."; return; }
-        if (images.Length < monitors.Count)
+        var covered = FullscreenWindows.CoveredMonitors(monitors);
+        var available = monitors.Where(monitor => !covered.Contains(monitor.Id)).ToArray();
+        if (available.Length == 0)
         {
-            Status = $"Found {images.Length} image(s) for {monitors.Count} monitors. Add more images for unique wallpapers.";
+            Status = "Wallpapers paused: fullscreen apps cover every monitor. Checking again at the next rotation.";
             return;
         }
-        var selected = WallpaperSelection.Choose(images, monitors.Count, current, monitors);
-        var failures = new List<string>();
-        for (var i = 0; i < monitors.Count; i++)
+        // Reserve the actual wallpapers of paused screens, including those set
+        // outside this process, so rotating other screens cannot duplicate them.
+        var reserved = monitors.Where(monitor => covered.Contains(monitor.Id))
+            .Select(monitor => desktop.Get(monitor.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var images = folders.SelectMany(f => f.Images).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(image => !reserved.Contains(image)).ToArray();
+        if (images.Length < available.Length)
         {
-            try { desktop.Set(monitors[i], selected[i]); current[monitors[i]] = selected[i]; }
+            Status = $"Found {images.Length} unreserved image(s) for {available.Length} rotating monitors. Add more images for unique wallpapers.";
+            return;
+        }
+        var selected = WallpaperSelection.Choose(images, available.Length, current, available.Select(monitor => monitor.Id).ToArray());
+        var failures = new List<string>();
+        for (var i = 0; i < available.Length; i++)
+        {
+            try { desktop.Set(available[i].Id, selected[i]); current[available[i].Id] = selected[i]; }
             catch (Exception ex) { failures.Add($"Monitor {i + 1}: {ex.Message}"); }
         }
-        Status = failures.Count > 0 ? string.Join("; ", failures) : $"{monitors.Count} monitors • {images.Length:N0} images • Changed at {DateTime.Now:t} • Every {settings.IntervalSeconds:N0} seconds";
+        Status = (failures.Count > 0 ? string.Join("; ", failures) : $"{available.Length} monitors • {images.Length:N0} images • Changed at {DateTime.Now:t} • Every {settings.IntervalSeconds:N0} seconds")
+            + (covered.Count > 0 ? $" • {covered.Count} monitor(s) paused for fullscreen apps" : "");
     }
 
     protected override void ExitThreadCore()

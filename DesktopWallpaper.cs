@@ -10,29 +10,43 @@ internal interface IDesktopWallpaper
     [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorId);
     [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint index);
     uint GetMonitorDevicePathCount();
-    void GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorId, out MonitorRect rect);
+    [PreserveSig]
+    int GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorId, out MonitorRect rect);
 }
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct MonitorRect { public int Left, Top, Right, Bottom; }
 
+internal sealed record WallpaperMonitor(string Id, int Width, int Height)
+{
+    public Rectangle Bounds { get; init; } = new(0, 0, Width, Height);
+}
+
 internal sealed class DesktopWallpaper : IDisposable
 {
     private readonly IDesktopWallpaper desktop = (IDesktopWallpaper)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD"), true)!)!;
 
-    public List<string> Monitors()
+    public List<WallpaperMonitor> Monitors()
     {
-        var result = new List<string>();
+        var result = new List<WallpaperMonitor>();
         for (uint i = 0; i < desktop.GetMonitorDevicePathCount(); i++)
         {
             var id = desktop.GetMonitorDevicePathAt(i);
-            desktop.GetMonitorRECT(id, out var rect);
-            if (rect.Right > rect.Left && rect.Bottom > rect.Top) result.Add(id);
+            var resultCode = desktop.GetMonitorRECT(id, out var rect);
+            // Windows can retain disconnected monitor records. Some drivers return
+            // E_FAIL with an empty rectangle instead of the documented S_FALSE.
+            if (resultCode == 1 || (resultCode == unchecked((int)0x80004005)
+                && rect.Left == 0 && rect.Top == 0 && rect.Right == 0 && rect.Bottom == 0)) continue;
+            Marshal.ThrowExceptionForHR(resultCode);
+            if (rect.Right > rect.Left && rect.Bottom > rect.Top)
+                result.Add(new(id, rect.Right - rect.Left, rect.Bottom - rect.Top)
+                { Bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom) });
         }
         return result;
     }
 
     public void Set(string monitor, string image) => desktop.SetWallpaper(monitor, image);
+    public string Get(string monitor) => desktop.GetWallpaper(monitor);
     public void Dispose() => Marshal.ReleaseComObject(desktop);
 }
 

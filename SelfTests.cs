@@ -2,6 +2,29 @@ namespace WallpaperChanger;
 
 internal static class SelfTests
 {
+    private sealed class ClickThroughTestOverlay : Form
+    {
+        protected override bool ShowWithoutActivation => true;
+
+        public ClickThroughTestOverlay()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            Opacity = 0.01;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                parameters.ExStyle |= 0x00080000 | 0x00000020 | 0x08000000;
+                return parameters;
+            }
+        }
+    }
+
     public static void Run()
     {
         var passed = new List<string>();
@@ -15,6 +38,27 @@ internal static class SelfTests
         Directory.CreateDirectory(temporary);
         try
         {
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+            {
+                var originalPriority = process.PriorityClass;
+                try
+                {
+                    BackgroundPriority.Update(settingsVisible: false);
+                    process.Refresh();
+                    Check(process.PriorityClass == System.Diagnostics.ProcessPriorityClass.Idle, "Tray mode uses lowest process priority");
+                    BackgroundPriority.Update(settingsVisible: true);
+                    process.Refresh();
+                    Check(process.PriorityClass == System.Diagnostics.ProcessPriorityClass.Normal, "Opening settings restores normal process priority");
+                }
+                finally { process.PriorityClass = originalPriority; }
+            }
+            var leftScreen = new Rectangle(-1920, 0, 1920, 1080);
+            var rightScreen = new Rectangle(0, 0, 2560, 1440);
+            Check(FullscreenWindows.Covers(leftScreen, leftScreen), "Detect exact fullscreen coverage on a negative-coordinate monitor");
+            Check(!FullscreenWindows.Covers(leftScreen, rightScreen), "Fullscreen coverage does not pause a different monitor");
+            Check(!FullscreenWindows.Covers(new Rectangle(0, 0, 2560, 1400), rightScreen), "A maximised window leaving room for the taskbar does not count as fullscreen");
+            Check(FullscreenWindows.Covers(Rectangle.FromLTRB(-1920, 0, 2560, 1440), leftScreen)
+                && FullscreenWindows.Covers(Rectangle.FromLTRB(-1920, 0, 2560, 1440), rightScreen), "A spanning fullscreen window protects every covered monitor");
             File.WriteAllText(Path.Combine(temporary, "photo.JPG"), "scanner fixture");
             File.WriteAllText(Path.Combine(temporary, "ignore.txt"), "not an image");
             Directory.CreateDirectory(Path.Combine(temporary, "nested"));
@@ -34,14 +78,26 @@ internal static class SelfTests
             Check(WallpaperSelection.Choose([], 3, previous, monitors).Count == 0, "Handle empty collection");
             Check(WallpaperSelection.Choose(["a.jpg"], 3, previous, monitors).Count == 1, "Never duplicate insufficient images");
             using var desktop = new DesktopWallpaper();
-            try
+            var connected = desktop.Monitors();
+            Check(connected.Count > 0, $"Enumerate active monitors using Windows COM ({connected.Count})");
+            Check(connected.All(monitor => monitor.Width > 0 && monitor.Height > 0), "Read active monitor pixel dimensions");
+            Check(connected.All(monitor => monitor.Bounds.Size == new Size(monitor.Width, monitor.Height)), "Monitor bounds retain desktop positions and pixel dimensions");
+            using (var fullscreen = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Bounds = connected[0].Bounds, ShowInTaskbar = false })
             {
-                var connected = desktop.Monitors();
-                Check(connected.Count > 0, $"Enumerate active monitors using Windows COM ({connected.Count})");
+                fullscreen.Show();
+                Application.DoEvents();
+                Check(FullscreenWindows.TryGetAppBounds(fullscreen.Handle, out var fullscreenBounds)
+                    && FullscreenWindows.Covers(fullscreenBounds, connected[0].Bounds), "A regular borderless fullscreen app is still protected");
+                Check(FullscreenWindows.CoveredMonitors(connected).Contains(connected[0].Id), "Detect a real borderless fullscreen window through Windows enumeration");
+                fullscreen.Hide();
+                Check(!FullscreenWindows.TryGetAppBounds(fullscreen.Handle, out _), "Hidden fullscreen windows do not pause rotation");
             }
-            catch (System.Runtime.InteropServices.COMException ex)
+            using (var overlay = new ClickThroughTestOverlay { Bounds = connected.Select(monitor => monitor.Bounds).Aggregate(Rectangle.Union) })
             {
-                passed.Add($"SKIPPED live monitor enumeration: Windows returned 0x{ex.HResult:X8}: {ex.Message}");
+                overlay.Show();
+                Application.DoEvents();
+                Check(!FullscreenWindows.TryGetAppBounds(overlay.Handle, out _), "A click-through overlay spanning both monitors does not pause either monitor");
+                overlay.Hide();
             }
             using var normal = TrayIcons.Create(false);
             using var warning = TrayIcons.Create(true);
