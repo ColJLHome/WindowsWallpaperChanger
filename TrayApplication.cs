@@ -2,8 +2,11 @@ namespace WallpaperChanger;
 
 internal sealed class TrayApplication : ApplicationContext
 {
+    private enum RotationResult { Handled, InsufficientImages, Deferred }
+
     private Settings settings;
     private readonly ImageCatalog catalog = ImageCatalog.ForCurrentUser();
+    private readonly WallpaperStaging staging = new(Path.Combine(Settings.DirectoryPath, "wallpaper-staging"));
     private readonly FolderScanner scanner;
     private readonly NotifyIcon tray;
     private readonly Icon normalIcon = TrayIcons.Create(false);
@@ -18,7 +21,7 @@ internal sealed class TrayApplication : ApplicationContext
     private DateTime nextScan = DateTime.MinValue;
     private DateTime nextArchiveCleanup = DateTime.MinValue;
     private Task? archiveCleanup;
-    private bool busy, exiting, forceChange;
+    private bool busy, exiting, forceChange, manualChange;
     private int settingsVersion;
     private string monitorSignature = "";
     public string Status { get; private set; } = "Checking wallpaper folders…";
@@ -36,7 +39,7 @@ internal sealed class TrayApplication : ApplicationContext
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open settings", null, (_, _) => ShowSettings());
         menu.Items.Add("Change wallpapers now", null, (_, _) => RequestChange());
-        menu.Items.Add("Delete current wallpaper?", null, (_, _) => ShowCurrentWallpapers());
+        menu.Items.Add("Delete current wallpaper…", null, async (_, _) => await ShowCurrentWallpapersAsync());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
         tray = new NotifyIcon { Icon = normalIcon, Text = "WallpaperChanger", Visible = true, ContextMenuStrip = menu };
@@ -64,7 +67,7 @@ internal sealed class TrayApplication : ApplicationContext
 
     private void UpdatePriority() => BackgroundPriority.Update(choosingWallpaper || window is { Visible: true, WindowState: not FormWindowState.Minimized });
 
-    private void ShowCurrentWallpapers()
+    private async Task ShowCurrentWallpapersAsync()
     {
         if (choosingWallpaper) return;
         choosingWallpaper = true;
@@ -73,8 +76,13 @@ internal sealed class TrayApplication : ApplicationContext
         {
             using var desktop = new DesktopWallpaper();
             var monitors = desktop.Monitors();
-            var shown = monitors.Select((monitor, index) => new ShownWallpaper(monitor.Id,
-                $"Monitor {index + 1} ({monitor.Width} ? {monitor.Height}, at {monitor.Bounds.X}, {monitor.Bounds.Y})", desktop.Get(monitor.Id)))
+            var shown = monitors.Select((monitor, index) =>
+            {
+                var displayed = desktop.Get(monitor.Id);
+                return new ShownWallpaper(monitor.Id,
+                    $"Monitor {index + 1} ({monitor.Width} × {monitor.Height}, at {monitor.Bounds.X}, {monitor.Bounds.Y})",
+                    staging.OriginalPath(displayed), displayed);
+            })
                 .Where(image => !string.IsNullOrWhiteSpace(image.Path)).ToArray();
             using var dialog = new CurrentWallpapersForm(shown, normalIcon);
             dialog.ShowDialog();
@@ -84,9 +92,10 @@ internal sealed class TrayApplication : ApplicationContext
             // Query Windows again: another app may have changed a wallpaper while
             // the chooser was open. Keep every unaffected monitor unchanged.
             monitors = desktop.Monitors();
-            var affected = monitors.Where(monitor => dialog.DeletedPaths.Contains(desktop.Get(monitor.Id)))
+            var affected = monitors.Where(monitor => dialog.DeletedPaths.Contains(staging.OriginalPath(desktop.Get(monitor.Id))))
                 .Select(monitor => monitor.Id).ToHashSet();
-            if (affected.Count > 0) Rotate(desktop, monitors, affected);
+            if (affected.Count > 0) await RotateAsync(desktop, monitors, affected);
+            if (exiting) return;
             window?.UpdateStatus(Status, folders);
         }
         catch (Exception ex)
@@ -111,7 +120,7 @@ internal sealed class TrayApplication : ApplicationContext
 
     private void RequestChange()
     {
-        forceChange = true;
+        manualChange = true;
         nextScan = DateTime.MinValue;
         _ = TickAsync();
     }
@@ -148,7 +157,6 @@ internal sealed class TrayApplication : ApplicationContext
             {
                 var results = await scanner.ScanAsync(settings, monitors, waitForProgress: false);
                 if (exiting || choosingWallpaper || version != settingsVersion) return;
-                if (folders.Any(folder => folder.IsScanning) && results.All(folder => !folder.IsScanning)) forceChange = true;
                 folders = results;
                 nextScan = DateTime.UtcNow.AddSeconds(folders.Any(folder => folder.IsScanning) ? 5 : 30);
             }
@@ -156,15 +164,20 @@ internal sealed class TrayApplication : ApplicationContext
             tray.Icon = needsAttention ? warningIcon : normalIcon;
             tray.Text = needsAttention ? "WallpaperChanger — folder needs attention" : "WallpaperChanger";
             if (settings.Folders.Count == 0) Status = "Add a folder to start your wallpaper collection.";
-            else if (forceChange || DateTime.UtcNow >= nextChange)
+            else if (manualChange || forceChange || DateTime.UtcNow >= nextChange)
             {
-                forceChange = false;
-                var rotationHandled = Rotate(desktop, monitors);
-                // Retry promptly as new candidates arrive, rather than waiting
-                // an entire rotation interval after an initially empty scan.
-                var waitingForImages = !rotationHandled && folders.Any(folder => folder.IsScanning);
-                nextChange = DateTime.UtcNow.AddSeconds(waitingForImages ? 1 : settings.IntervalSeconds);
-                if (waitingForImages && nextScan > nextChange) nextScan = nextChange;
+                var requestedManually = manualChange;
+                manualChange = false;
+                var result = await RotateAsync(desktop, monitors, waitForIdle: !requestedManually);
+                if (exiting || choosingWallpaper || version != settingsVersion) return;
+                if (result != RotationResult.Deferred)
+                {
+                    forceChange = false;
+                    var waitingForImages = result == RotationResult.InsufficientImages && folders.Any(folder => folder.IsScanning);
+                    if (waitingForImages && requestedManually) manualChange = true;
+                    nextChange = DateTime.UtcNow.AddSeconds(waitingForImages ? 1 : settings.IntervalSeconds);
+                    if (waitingForImages && nextScan > nextChange) nextScan = nextChange;
+                }
             }
             var availability = folders.Count(f => !f.Available && !f.IsScanning);
             var warnings = folders.Count(f => f.Available && f.HasWarnings);
@@ -179,27 +192,30 @@ internal sealed class TrayApplication : ApplicationContext
             Status = "Could not update wallpapers: " + ex.Message;
             nextChange = DateTime.UtcNow.AddSeconds(30);
             forceChange = false;
+            manualChange = false;
             window?.UpdateStatus(Status, folders);
         }
         finally { busy = false; }
     }
 
-    private bool Rotate(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors, IReadOnlySet<string>? onlyMonitors = null)
+    private async Task<RotationResult> RotateAsync(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors,
+        IReadOnlySet<string>? onlyMonitors = null, bool waitForIdle = false)
     {
-        if (monitors.Count == 0) { Status = "No active monitors found. Retrying automatically."; return true; }
+        if (monitors.Count == 0) { Status = "No active monitors found. Retrying automatically."; return RotationResult.Handled; }
+        if (waitForIdle && !InputIdle.CanRotate()) return DeferRotation();
         var covered = FullscreenWindows.CoveredMonitors(monitors);
         var available = monitors.Where(monitor => !covered.Contains(monitor.Id)
             && (onlyMonitors == null || onlyMonitors.Contains(monitor.Id))).ToArray();
         if (available.Length == 0)
         {
             Status = "Wallpapers paused: fullscreen apps cover every monitor. Checking again at the next rotation.";
-            return true;
+            return RotationResult.Handled;
         }
         // Reserve the actual wallpapers of paused screens, including those set
         // outside this process, so rotating other screens cannot duplicate them.
         var rotatingIds = available.Select(monitor => monitor.Id).ToHashSet();
         var reserved = monitors.Where(monitor => !rotatingIds.Contains(monitor.Id))
-            .Select(monitor => desktop.Get(monitor.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .Select(monitor => staging.OriginalPath(desktop.Get(monitor.Id))).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var images = folders.SelectMany(f => f.Images).Distinct(StringComparer.OrdinalIgnoreCase)
             .Where(image => !reserved.Contains(image) && !deletedImages.Contains(image)).ToArray();
         var sizes = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
@@ -211,22 +227,66 @@ internal sealed class TrayApplication : ApplicationContext
             if (folders.Any(folder => folder.IsScanning))
             {
                 Status = $"Scanning collection: {images.Length:N0} qualifying image(s) found so far. Waiting for images for every monitor.";
-                return false;
+                return RotationResult.InsufficientImages;
             }
             Status = $"Found {images.Length} unreserved image(s) for {available.Length} rotating monitors. Add more images"
                 + (settings.MinimumWidthPercent > 0 || settings.MinimumHeightPercent > 0 ? " or lower the minimum percentages" : "")
                 + ". Each monitor needs a distinct qualifying image.";
-            return false;
+            return RotationResult.InsufficientImages;
         }
+        var version = settingsVersion;
         var failures = new List<string>();
-        for (var i = 0; i < available.Length; i++)
+        var prepared = await Task.WhenAll(selected.Select(async source =>
         {
-            try { desktop.Set(available[i].Id, selected[i]); current[available[i].Id] = selected[i]; }
-            catch (Exception ex) { failures.Add($"Monitor {i + 1}: {ex.Message}"); }
+            try { return (Path: await staging.PrepareAsync(source), Error: (string?)null); }
+            catch (Exception ex) { return (Path: (string?)null, Error: ex.Message); }
+        }));
+        try
+        {
+            if (exiting || version != settingsVersion || (choosingWallpaper && onlyMonitors == null)
+                || !monitors.SequenceEqual(desktop.Monitors())) return RotationResult.Deferred;
+            if (waitForIdle && !InputIdle.CanRotate()) return DeferRotation();
+            // A fullscreen window can open or move while a network copy runs.
+            covered = FullscreenWindows.CoveredMonitors(monitors);
+            var changed = 0;
+            for (var i = 0; i < available.Length; i++)
+            {
+                var monitor = available[i];
+                if (covered.Contains(monitor.Id)) continue;
+                if (prepared[i].Path is not { } path)
+                {
+                    failures.Add($"Could not prepare {Path.GetFileName(selected[i])}: {prepared[i].Error}");
+                    continue;
+                }
+                try
+                {
+                    desktop.Set(monitor.Id, path);
+                    prepared[i] = (null, null); // Windows can continue to read this copy.
+                    current[monitor.Id] = selected[i];
+                    changed++;
+                }
+                catch (Exception ex) { failures.Add($"Monitor {i + 1}: {ex.Message}"); }
+            }
+            Status = (failures.Count > 0 ? string.Join("; ", failures) : changed == 0
+                ? "Wallpaper rotation paused for fullscreen apps."
+                : $"{changed} monitors • {images.Length:N0} images • Changed at {DateTime.Now:t} • Every {settings.IntervalSeconds:N0} seconds")
+                + (covered.Count > 0 ? $" • {covered.Count} monitor(s) paused for fullscreen apps" : "");
+            var inUse = monitors.Select(monitor => desktop.Get(monitor.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            _ = Task.Run(() => staging.Prune(inUse));
+            return RotationResult.Handled;
         }
-        Status = (failures.Count > 0 ? string.Join("; ", failures) : $"{available.Length} monitors • {images.Length:N0} images • Changed at {DateTime.Now:t} • Every {settings.IntervalSeconds:N0} seconds")
-            + (covered.Count > 0 ? $" • {covered.Count} monitor(s) paused for fullscreen apps" : "");
-        return true;
+        finally
+        {
+            for (var i = 0; i < prepared.Length; i++)
+                if (prepared[i].Path is { } path && !string.Equals(path, selected[i], StringComparison.OrdinalIgnoreCase))
+                    staging.Discard(path);
+        }
+    }
+
+    private RotationResult DeferRotation()
+    {
+        Status = $"Wallpaper change waiting for {InputIdle.RequiredSeconds} seconds without keyboard or mouse input.";
+        return RotationResult.Deferred;
     }
 
     protected override void ExitThreadCore()

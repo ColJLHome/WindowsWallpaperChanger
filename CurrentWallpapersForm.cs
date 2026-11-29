@@ -2,7 +2,7 @@ using Microsoft.VisualBasic.FileIO;
 
 namespace WallpaperChanger;
 
-internal sealed record ShownWallpaper(string MonitorId, string Label, string Path)
+internal sealed record ShownWallpaper(string MonitorId, string Label, string Path, string? LocalPreview = null)
 {
     public override string ToString() => $"{Label} — {System.IO.Path.GetFileName(Path)}";
 }
@@ -87,7 +87,7 @@ internal sealed class CurrentWallpapersForm : Form
         detail.Text = "Loading preview…";
         try
         {
-            var image = await Task.Run(() => LoadThumbnail(selected.Path));
+            var image = await Task.Run(() => LoadThumbnail(selected.LocalPreview ?? selected.Path));
             if (IsDisposed || version != previewVersion) { image.Dispose(); return; }
             preview.Image = image;
             detail.Text = "Deletes the original file. Windows uses the Recycle Bin where available.";

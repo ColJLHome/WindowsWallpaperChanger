@@ -53,6 +53,27 @@ internal static class SelfTests
                 }
                 finally { process.PriorityClass = originalPriority; }
             }
+            var stagingDirectory = Path.Combine(temporary, "staging");
+            var staging = new WallpaperStaging(stagingDirectory);
+            var localSource = Path.Combine(temporary, "staging-fixture.png");
+            File.WriteAllText(localSource, "wallpaper bytes");
+            Check(!WallpaperStaging.NeedsCopy(localSource) && WallpaperStaging.NeedsCopy(@"\\server\share\image.png")
+                && WallpaperStaging.NeedsCopy(@"\\?\UNC\server\share\image.png"), "Classify local and UNC paths for staging");
+            var stagedImage = staging.Copy(localSource);
+            Check(File.ReadAllText(stagedImage) == "wallpaper bytes" && new WallpaperStaging(stagingDirectory).OriginalPath(stagedImage) == localSource,
+                "Keep the local image bytes and recover its original path after restart");
+            File.SetLastWriteTimeUtc(stagedImage, DateTime.UtcNow.AddHours(-2));
+            staging.Prune(new HashSet<string> { stagedImage });
+            Check(File.Exists(stagedImage), "Keep an old staged copy while Windows is using it");
+            staging.Prune(new HashSet<string>());
+            Check(!File.Exists(stagedImage) && !File.Exists(stagedImage + ".source") && File.Exists(localSource),
+                "Remove an unused staged copy and its metadata while preserving the source");
+            File.Delete(localSource);
+            Directory.Delete(stagingDirectory);
+            Check(!InputIdle.HasBeenIdle(30_999, 1_000), "Recent input defers automatic wallpaper changes");
+            Check(InputIdle.HasBeenIdle(31_000, 1_000), "Automatic changes can run after 30 seconds of inactivity");
+            Check(InputIdle.HasBeenIdle(25_000, unchecked((uint)-5_000)), "Input idle detection handles Windows tick count wraparound");
+            Check(!InputIdle.HasBeenIdle(10_000, 10_001), "A slightly future input timestamp does not trigger rotation");
             var leftScreen = new Rectangle(-1920, 0, 1920, 1080);
             var rightScreen = new Rectangle(0, 0, 2560, 1440);
             Check(FullscreenWindows.Covers(leftScreen, leftScreen), "Detect exact fullscreen coverage on a negative-coordinate monitor");
