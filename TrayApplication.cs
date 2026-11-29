@@ -12,6 +12,8 @@ internal sealed class TrayApplication : ApplicationContext
     private SettingsForm? window;
     private FolderResult[] folders = [];
     private readonly Dictionary<string, string> current = new();
+    private readonly HashSet<string> deletedImages = new(StringComparer.OrdinalIgnoreCase);
+    private bool choosingWallpaper;
     private DateTime nextChange = DateTime.UtcNow;
     private DateTime nextScan = DateTime.MinValue;
     private DateTime nextArchiveCleanup = DateTime.MinValue;
@@ -34,6 +36,7 @@ internal sealed class TrayApplication : ApplicationContext
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open settings", null, (_, _) => ShowSettings());
         menu.Items.Add("Change wallpapers now", null, (_, _) => RequestChange());
+        menu.Items.Add("Delete current wallpaper?", null, (_, _) => ShowCurrentWallpapers());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
         tray = new NotifyIcon { Icon = normalIcon, Text = "WallpaperChanger", Visible = true, ContextMenuStrip = menu };
@@ -59,7 +62,39 @@ internal sealed class TrayApplication : ApplicationContext
         window.ShowInForeground();
     }
 
-    private void UpdatePriority() => BackgroundPriority.Update(window is { Visible: true, WindowState: not FormWindowState.Minimized });
+    private void UpdatePriority() => BackgroundPriority.Update(choosingWallpaper || window is { Visible: true, WindowState: not FormWindowState.Minimized });
+
+    private void ShowCurrentWallpapers()
+    {
+        if (choosingWallpaper) return;
+        choosingWallpaper = true;
+        UpdatePriority();
+        try
+        {
+            using var desktop = new DesktopWallpaper();
+            var monitors = desktop.Monitors();
+            var shown = monitors.Select((monitor, index) => new ShownWallpaper(monitor.Id,
+                $"Monitor {index + 1} ({monitor.Width} ? {monitor.Height}, at {monitor.Bounds.X}, {monitor.Bounds.Y})", desktop.Get(monitor.Id)))
+                .Where(image => !string.IsNullOrWhiteSpace(image.Path)).ToArray();
+            using var dialog = new CurrentWallpapersForm(shown, normalIcon);
+            dialog.ShowDialog();
+            if (dialog.DeletedPaths.Count == 0) return;
+            deletedImages.UnionWith(dialog.DeletedPaths);
+            nextScan = DateTime.MinValue;
+            // Query Windows again: another app may have changed a wallpaper while
+            // the chooser was open. Keep every unaffected monitor unchanged.
+            monitors = desktop.Monitors();
+            var affected = monitors.Where(monitor => dialog.DeletedPaths.Contains(desktop.Get(monitor.Id)))
+                .Select(monitor => monitor.Id).ToHashSet();
+            if (affected.Count > 0) Rotate(desktop, monitors, affected);
+            window?.UpdateStatus(Status, folders);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Could not manage current wallpapers:\n\n" + ex.Message, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally { choosingWallpaper = false; UpdatePriority(); }
+    }
 
     private void ApplySettings(Settings updated)
     {
@@ -83,7 +118,7 @@ internal sealed class TrayApplication : ApplicationContext
 
     private async Task TickAsync()
     {
-        if (busy || exiting) return;
+        if (busy || exiting || choosingWallpaper) return;
         busy = true;
         try
         {
@@ -112,7 +147,7 @@ internal sealed class TrayApplication : ApplicationContext
             if (DateTime.UtcNow >= nextScan)
             {
                 var results = await scanner.ScanAsync(settings, monitors, waitForProgress: false);
-                if (exiting || version != settingsVersion) return;
+                if (exiting || choosingWallpaper || version != settingsVersion) return;
                 if (folders.Any(folder => folder.IsScanning) && results.All(folder => !folder.IsScanning)) forceChange = true;
                 folders = results;
                 nextScan = DateTime.UtcNow.AddSeconds(folders.Any(folder => folder.IsScanning) ? 5 : 30);
@@ -149,11 +184,12 @@ internal sealed class TrayApplication : ApplicationContext
         finally { busy = false; }
     }
 
-    private bool Rotate(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors)
+    private bool Rotate(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors, IReadOnlySet<string>? onlyMonitors = null)
     {
         if (monitors.Count == 0) { Status = "No active monitors found. Retrying automatically."; return true; }
         var covered = FullscreenWindows.CoveredMonitors(monitors);
-        var available = monitors.Where(monitor => !covered.Contains(monitor.Id)).ToArray();
+        var available = monitors.Where(monitor => !covered.Contains(monitor.Id)
+            && (onlyMonitors == null || onlyMonitors.Contains(monitor.Id))).ToArray();
         if (available.Length == 0)
         {
             Status = "Wallpapers paused: fullscreen apps cover every monitor. Checking again at the next rotation.";
@@ -161,10 +197,11 @@ internal sealed class TrayApplication : ApplicationContext
         }
         // Reserve the actual wallpapers of paused screens, including those set
         // outside this process, so rotating other screens cannot duplicate them.
-        var reserved = monitors.Where(monitor => covered.Contains(monitor.Id))
+        var rotatingIds = available.Select(monitor => monitor.Id).ToHashSet();
+        var reserved = monitors.Where(monitor => !rotatingIds.Contains(monitor.Id))
             .Select(monitor => desktop.Get(monitor.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var images = folders.SelectMany(f => f.Images).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Where(image => !reserved.Contains(image)).ToArray();
+            .Where(image => !reserved.Contains(image) && !deletedImages.Contains(image)).ToArray();
         var sizes = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
         foreach (var folder in folders)
             foreach (var image in folder.ImageSizes) sizes[image.Key] = image.Value;

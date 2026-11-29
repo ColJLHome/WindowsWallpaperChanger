@@ -300,6 +300,48 @@ internal static class SelfTests
                         if (!parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds)) return false;
                     return true;
                 });
+            var wallpaperPath = Path.Combine(temporary, "wallpaper-preview.png");
+            using (var source = new Bitmap(2000, 800))
+            {
+                using var graphics = Graphics.FromImage(source);
+                graphics.Clear(Color.CornflowerBlue);
+                source.Save(wallpaperPath);
+            }
+            using (var thumbnail = CurrentWallpapersForm.LoadThumbnail(wallpaperPath))
+            using (var exclusive = File.Open(wallpaperPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Check(thumbnail.Size == new Size(1000, 400), "Wallpaper preview preserves aspect ratio and bounds memory use");
+                Check(thumbnail.GetPixel(500, 200).ToArgb() == Color.CornflowerBlue.ToArgb(), "Detached wallpaper preview retains image contents while the source can be opened exclusively");
+            }
+            using (var chooser = new CurrentWallpapersForm([
+                new("first", "Monitor 1 (2000 × 800, at 0, 0)", wallpaperPath),
+                new("second", "Monitor 2 (1920 × 1080, at 2000, 0)", Path.Combine(temporary, "unavailable.png"))], normal))
+            {
+                chooser.Show();
+                var imageList = Descendants(chooser).OfType<ListBox>().Single();
+                var deleteButton = Descendants(chooser).OfType<Button>().Single(button => button.Text == "Delete file…");
+                var imagePreview = Descendants(chooser).OfType<PictureBox>().Single();
+                void PumpUntil(Func<bool> ready)
+                {
+                    var timeout = DateTime.UtcNow.AddSeconds(5);
+                    while (!ready() && DateTime.UtcNow < timeout) { Application.DoEvents(); Thread.Sleep(10); }
+                    Check(ready(), "Wallpaper preview finishes without blocking the UI");
+                }
+                PumpUntil(() => deleteButton.Enabled);
+                Check(imagePreview.Image != null && Descendants(chooser).OfType<TextBox>().Single().Text == wallpaperPath,
+                    "Wallpaper chooser shows the selected monitor's image and exact source path");
+                chooser.Size = chooser.MinimumSize;
+                Application.DoEvents();
+                Check(InteractiveControlsFit(chooser), "Wallpaper chooser controls fit at minimum size");
+                using var chooserPreview = new Bitmap(chooser.Width, chooser.Height);
+                chooser.DrawToBitmap(chooserPreview, new Rectangle(Point.Empty, chooser.Size));
+                chooserPreview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-current-wallpapers.png"));
+                imageList.SelectedIndex = 1;
+                PumpUntil(() => Descendants(chooser).OfType<Label>().Any(label => label.Text.StartsWith("Cannot preview")));
+                Check(!deleteButton.Enabled && imagePreview.Image == null, "Unavailable wallpaper cannot be deleted using a stale preview");
+                chooser.Close();
+                Check(File.Exists(wallpaperPath) && chooser.DeletedPaths.Count == 0, "Closing the wallpaper chooser does not delete files");
+            }
             Check(InteractiveControlsFit(form), "Settings buttons and inputs fit within their containers");
             using var preview = new Bitmap(form.Width, form.Height);
             form.DrawToBitmap(preview, new Rectangle(0, 0, form.Width, form.Height));

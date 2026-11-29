@@ -1,0 +1,136 @@
+using Microsoft.VisualBasic.FileIO;
+
+namespace WallpaperChanger;
+
+internal sealed record ShownWallpaper(string MonitorId, string Label, string Path)
+{
+    public override string ToString() => $"{Label} — {System.IO.Path.GetFileName(Path)}";
+}
+
+internal sealed class CurrentWallpapersForm : Form
+{
+    private readonly ListBox wallpapers = new() { Dock = DockStyle.Fill, IntegralHeight = false };
+    private readonly PictureBox preview = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.White };
+    private readonly TextBox path = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical };
+    private readonly Label detail = new() { Dock = DockStyle.Fill, AutoSize = true };
+    private readonly Button delete = new() { Text = "Delete file…", AutoSize = true, Enabled = false };
+    private int previewVersion;
+    public HashSet<string> DeletedPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public CurrentWallpapersForm(IEnumerable<ShownWallpaper> images, Icon icon)
+    {
+        Text = "Delete current wallpaper";
+        Icon = icon;
+        StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96, 96);
+        Font = new Font("Segoe UI", 10);
+        ClientSize = new Size(760, 660);
+        MinimumSize = new Size(600, 580);
+        BackColor = SettingsAppearance.Canvas;
+        ForeColor = SettingsAppearance.Ink;
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Padding = new Padding(20) };
+        layout.ColumnStyles.Add(new(SizeType.Percent, 100));
+        layout.RowStyles.Add(new(SizeType.AutoSize));
+        layout.RowStyles.Add(new(SizeType.Absolute, 100));
+        layout.RowStyles.Add(new(SizeType.Percent, 100));
+        layout.RowStyles.Add(new(SizeType.Absolute, 64));
+        layout.RowStyles.Add(new(SizeType.AutoSize));
+        layout.RowStyles.Add(new(SizeType.AutoSize));
+        layout.Controls.Add(new Label { Text = "Select a monitor and check the image and full path before deleting.", AutoSize = true, Dock = DockStyle.Fill }, 0, 0);
+        layout.Controls.Add(wallpapers, 0, 1);
+        layout.Controls.Add(preview, 0, 2);
+        layout.Controls.Add(path, 0, 3);
+        layout.Controls.Add(detail, 0, 4);
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
+        var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+        buttons.Controls.Add(close);
+        buttons.Controls.Add(delete);
+        layout.Controls.Add(buttons, 0, 5);
+        Controls.Add(layout);
+        CancelButton = close;
+        wallpapers.SelectedIndexChanged += async (_, _) => await LoadPreviewAsync();
+        delete.Click += (_, _) => DeleteSelected();
+        wallpapers.Items.AddRange(images.Cast<object>().ToArray());
+        Shown += (_, _) =>
+        {
+            if (wallpapers.Items.Count > 0) wallpapers.SelectedIndex = 0;
+            else detail.Text = "Windows did not report any current wallpaper files.";
+        };
+    }
+
+    internal static Bitmap LoadThumbnail(string imagePath)
+    {
+        // Draw a detached, bounded copy so the preview never locks the source file.
+        using var stream = File.OpenRead(imagePath);
+        using var image = Image.FromStream(stream);
+        var scale = Math.Min(1, Math.Min(1000d / image.Width, 600d / image.Height));
+        var thumbnail = new Bitmap(Math.Max(1, (int)(image.Width * scale)), Math.Max(1, (int)(image.Height * scale)));
+        try
+        {
+            using var graphics = Graphics.FromImage(thumbnail);
+            graphics.Clear(Color.White);
+            graphics.DrawImage(image, new Rectangle(Point.Empty, thumbnail.Size));
+            return thumbnail;
+        }
+        catch { thumbnail.Dispose(); throw; }
+    }
+
+    private async Task LoadPreviewAsync()
+    {
+        var version = ++previewVersion;
+        delete.Enabled = false;
+        preview.Image?.Dispose();
+        preview.Image = null;
+        if (wallpapers.SelectedItem is not ShownWallpaper selected) { path.Clear(); return; }
+        path.Text = selected.Path;
+        detail.Text = "Loading preview…";
+        try
+        {
+            var image = await Task.Run(() => LoadThumbnail(selected.Path));
+            if (IsDisposed || version != previewVersion) { image.Dispose(); return; }
+            preview.Image = image;
+            detail.Text = "Deletes the original file. Windows uses the Recycle Bin where available.";
+            delete.Enabled = true;
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && version == previewVersion)
+                detail.Text = "Cannot preview this file; deletion is disabled. " + ex.Message;
+        }
+    }
+
+    private void DeleteSelected()
+    {
+        if (!delete.Enabled || wallpapers.SelectedItem is not ShownWallpaper selected) return;
+        if (MessageBox.Show(this, $"Delete this original wallpaper file?\n\n{selected.Label}\n{selected.Path}\n\nWindows will send it to the Recycle Bin where supported. Network shares and some drives may require permanent deletion; Windows will ask before proceeding.",
+            "Delete wallpaper file?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        try
+        {
+            // Keep shell confirmation enabled: it must warn if recycling is unavailable.
+            FileSystem.DeleteFile(selected.Path, UIOption.AllDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+            DeletedPaths.Add(selected.Path);
+            for (var i = wallpapers.Items.Count - 1; i >= 0; i--)
+                if (string.Equals(((ShownWallpaper)wallpapers.Items[i]).Path, selected.Path, StringComparison.OrdinalIgnoreCase))
+                    wallpapers.Items.RemoveAt(i);
+            if (wallpapers.Items.Count > 0) wallpapers.SelectedIndex = 0;
+            else detail.Text = "Deleted. Close this window to resume wallpaper rotation.";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Could not delete the file:\n\n" + ex.Message, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            previewVersion++;
+            preview.Image?.Dispose();
+            preview.Image = null;
+        }
+        base.Dispose(disposing);
+    }
+}
