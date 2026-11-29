@@ -35,6 +35,7 @@ internal static class SelfTests
         }
 
         var temporary = Path.Combine(Path.GetTempPath(), "WallpaperChanger-tests-" + Guid.NewGuid());
+        var startupTestKey = @"Software\WallpaperChanger\Tests\" + Guid.NewGuid();
         Directory.CreateDirectory(temporary);
         try
         {
@@ -59,6 +60,25 @@ internal static class SelfTests
             Check(!FullscreenWindows.Covers(new Rectangle(0, 0, 2560, 1400), rightScreen), "A maximised window leaving room for the taskbar does not count as fullscreen");
             Check(FullscreenWindows.Covers(Rectangle.FromLTRB(-1920, 0, 2560, 1440), leftScreen)
                 && FullscreenWindows.Covers(Rectangle.FromLTRB(-1920, 0, 2560, 1440), rightScreen), "A spanning fullscreen window protects every covered monitor");
+            var startupCommand = LoginStartup.BuildCommand(@"C:\Apps With Spaces\WallpaperChanger.exe", null);
+            Check(startupCommand == "\"C:\\Apps With Spaces\\WallpaperChanger.exe\" --startup", "Quote executable paths for login startup");
+            Check(LoginStartup.BuildCommand(@"C:\Program Files\dotnet\dotnet.exe", @"C:\My App\WallpaperChanger.dll")
+                == "\"C:\\Program Files\\dotnet\\dotnet.exe\" \"C:\\My App\\WallpaperChanger.dll\" --startup", "Support login startup when launched through dotnet");
+            var loginStartup = new LoginStartup(startupTestKey, startupCommand);
+            Check(!loginStartup.IsEnabled, "Login startup is off without an entry");
+            using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(startupTestKey)) key.SetValue("OtherApp", "untouched");
+            loginStartup.SetEnabled(true);
+            loginStartup.SetEnabled(true);
+            Check(loginStartup.IsEnabled, "Enable login startup idempotently");
+            loginStartup.SetEnabled(false);
+            loginStartup.SetEnabled(false);
+            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(startupTestKey))
+                Check(!loginStartup.IsEnabled && (string?)key?.GetValue("OtherApp") == "untouched", "Disable only our startup entry and preserve other applications");
+            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(startupTestKey, writable: true)) key!.SetValue(LoginStartup.ValueName, "old application path");
+            Check(!loginStartup.IsEnabled, "A stale startup path does not count as enabled for this executable");
+            loginStartup.SetEnabled(true);
+            Check(loginStartup.IsEnabled, "Enabling startup updates a stale application path");
+            loginStartup.SetEnabled(false);
             File.WriteAllText(Path.Combine(temporary, "photo.JPG"), "scanner fixture");
             File.WriteAllText(Path.Combine(temporary, "ignore.txt"), "not an image");
             Directory.CreateDirectory(Path.Combine(temporary, "nested"));
@@ -67,16 +87,150 @@ internal static class SelfTests
             Check(FolderScanner.Scan(temporary, true).Images.Length == 2, "Scan subfolders");
             Check(!FolderScanner.Scan(Path.Combine(temporary, "missing"), true).Available, "Detect missing location");
             Check(FolderScanner.Scan(temporary, true).Available, "Detect recovered location");
+            var missingFolder = Path.Combine(temporary, "missing");
+            var missingResult = FolderScanner.Scan(missingFolder, false);
+            Check(missingResult.Diagnostics.Contains(missingFolder) && missingResult.Diagnostics.Contains("List files")
+                && missingResult.Diagnostics.Contains("0x80070003") && missingResult.Diagnostics.Contains("Windows error 3"), "Missing folder diagnostics include exact path, operation and Windows error");
+            var pendingProgress = new FolderScanProgress(temporary, true);
+            pendingProgress.Operation("List files", temporary);
+            var unconfirmed = pendingProgress.Snapshot(true);
+            Check(unconfirmed.IsScanning && !unconfirmed.Available && !unconfirmed.HasWarnings
+                && unconfirmed.Diagnostics.Contains("availability not yet confirmed"), "Pending access is scanning rather than a confirmed folder failure");
+            pendingProgress.FolderRead(temporary);
+            pendingProgress.ImageChecked(Path.Combine(temporary, "photo.JPG"), null);
+            pendingProgress.Operation("Read image dimensions", Path.Combine(temporary, "slow.jpg"));
+            var slowResult = pendingProgress.Snapshot(true);
+            Check(slowResult.IsScanning && slowResult.Available && slowResult.Images.Length == 1
+                && slowResult.Diagnostics.Contains("slow.jpg") && slowResult.Diagnostics.Contains("Read image dimensions"), "Slow scan retains images and reports current operation without marking root unavailable");
+            pendingProgress.Error(Path.Combine(temporary, "restricted"), "List files", new UnauthorizedAccessException("Access denied"));
+            var partialResult = pendingProgress.Snapshot(false);
+            Check(partialResult.Available && partialResult.HasWarnings && partialResult.Images.Length == 1
+                && partialResult.Diagnostics.Contains("restricted") && partialResult.Diagnostics.Contains("Access denied"), "Subfolder access errors preserve accessible root and available images");
 
-            var monitors = new[] { "one", "two", "three" };
+            var sizes = Path.Combine(temporary, "sizes");
+            Directory.CreateDirectory(Path.Combine(sizes, "nested"));
+            void ImageFixture(string relativePath, int width, int height)
+            {
+                using var bitmap = new Bitmap(width, height);
+                bitmap.Save(Path.Combine(sizes, relativePath), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            ImageFixture("exact.png", 100, 80);
+            ImageFixture("narrow.png", 99, 100);
+            ImageFixture("short.png", 120, 79);
+            ImageFixture(Path.Combine("nested", "large.png"), 120, 100);
+            File.WriteAllText(Path.Combine(sizes, "broken.jpg"), "invalid image");
+            var smallMonitor = new WallpaperMonitor("small", 200, 160);
+            WallpaperMonitor[] filterMonitors = [smallMonitor];
+            var filtered = FolderScanner.Scan(sizes, true, filterMonitors, 50, 50);
+            Check(filtered.Images.Select(Path.GetFileName).Order().SequenceEqual(new[] { "exact.png", "large.png" }), "Include exact threshold and larger images; reject either smaller dimension");
+            Check(filtered.Available && filtered.Detail.Contains("2 below minimum size") && filtered.Detail.Contains("1 unreadable"), "Report size exclusions and corrupt images without marking folder unavailable");
+            Check(filtered.Diagnostics.Contains("broken.jpg") && filtered.Diagnostics.Contains("Read image dimensions"), "Unreadable image diagnostics identify the affected file");
+            Check(FolderScanner.Scan(sizes, false, filterMonitors, 50, 50).Images.Length == 1, "Apply size filter without scanning subfolders");
+            Check(FolderScanner.Scan(sizes, true, filterMonitors, 50, 0).Images.Length == 3, "Allow width-only threshold");
+            Check(FolderScanner.Scan(sizes, true, filterMonitors, 0, 50).Images.Length == 3, "Allow height-only threshold");
+            Check(FolderScanner.Scan(sizes, true).Images.Length == 5, "Zero thresholds disable dimension filtering");
+            Check(FolderScanner.Scan(sizes, true, filterMonitors, 1000, 1000).Images.Length == 0, "Handle no images meeting thresholds");
+            Check(Directory.GetFiles(sizes, "*", SearchOption.AllDirectories).Length == 5, "Filtering preserves every original file");
+            using (File.Open(Path.Combine(sizes, "exact.png"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Check(true, "Dimension checks release image file handles");
+            var roundTrip = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(new Settings { MinimumWidthPercent = 100, MinimumHeightPercent = 80 }))!;
+            Check(roundTrip.MinimumWidthPercent == 100 && roundTrip.MinimumHeightPercent == 80, "Persist both dimension thresholds");
+            var legacy = System.Text.Json.JsonSerializer.Deserialize<Settings>("{}")!;
+            Check(legacy.MinimumWidthPercent == 0 && legacy.MinimumHeightPercent == 0, "Existing settings default to no size filter");
+            var asyncResult = Task.Run(async () => await new FolderScanner().ScanAsync(new Settings { Folders = [sizes], MinimumWidthPercent = 50, MinimumHeightPercent = 50 }, filterMonitors)).GetAwaiter().GetResult();
+            Check(asyncResult.Single().Images.Length == 2, "Background scans apply configured size thresholds");
+
+            var catalogPath = Path.Combine(temporary, "test-images.db");
+            var catalog = new ImageCatalog(catalogPath);
+            FolderScanner.Scan(sizes, true, catalog: catalog);
+            var reopened = new ImageCatalog(catalogPath);
+            var exactPath = Path.Combine(sizes, "exact.png");
+            var nestedPath = Path.Combine(sizes, "nested", "large.png");
+            Check(reopened.Load(sizes).Count == 5 && reopened.Load(sizes)[exactPath].Dimensions == new Size(100, 80),
+                "SQLite persists dimensions for all images even with size filtering disabled");
+            FolderScanner.Scan(sizes, false, catalog: reopened);
+            Check(reopened.Load(sizes)[nestedPath].ArchivedAt == null, "A nonrecursive scan leaves nested catalog entries active");
+            var isolated = Path.Combine(temporary, "isolated");
+            Directory.CreateDirectory(isolated);
+            var missingImage = Path.Combine(isolated, "missing.png");
+            File.Copy(exactPath, missingImage);
+            FolderScanner.Scan(isolated, true, catalog: catalog);
+            Directory.Move(isolated, isolated + "-offline");
+            FolderScanner.Scan(isolated, true, catalog: catalog);
+            Check(reopened.Load(isolated)[missingImage].ArchivedAt == null, "An unavailable location does not archive its images");
+            Directory.Move(isolated + "-offline", isolated);
+            File.Delete(missingImage);
+            var emptyScan = FolderScanner.Scan(isolated, true, catalog: catalog);
+            var archivedAt = reopened.Load(isolated)[missingImage].ArchivedAt;
+            Check(emptyScan.Images.Length == 0 && archivedAt.HasValue && reopened.Load(sizes)[exactPath].ArchivedAt == null,
+                "Missing images are archived and excluded from rotation without affecting other locations");
+            FolderScanner.Scan(isolated, true, catalog: catalog);
+            Check(reopened.Load(isolated)[missingImage].ArchivedAt == archivedAt, "Rescanning a missing image preserves its archive date");
+            File.Copy(nestedPath, missingImage);
+            var restored = FolderScanner.Scan(isolated, true, [smallMonitor], 50, 50, catalog: reopened);
+            Check(restored.Images.Single() == missingImage && reopened.Load(isolated)[missingImage] is { ArchivedAt: null, Dimensions: { Width: 120, Height: 100 } },
+                "Returning files are reactivated and changed files refresh stored dimensions");
+            File.Delete(missingImage);
+            FolderScanner.Scan(isolated, true, catalog: reopened);
+            var archived = DateTimeOffset.FromUnixTimeMilliseconds(reopened.Load(isolated)[missingImage].ArchivedAt!.Value);
+            reopened.DeleteExpired(archived.AddDays(7).AddMilliseconds(-1), 7);
+            Check(reopened.Load(isolated).ContainsKey(missingImage), "Archived images are kept for the full retention period");
+            reopened.DeleteExpired(archived.AddDays(7), 8);
+            Check(reopened.Load(isolated).ContainsKey(missingImage), "Extending retention also extends existing archives");
+            reopened.DeleteExpired(archived.AddDays(7), 7);
+            Check(reopened.Load(isolated).Count == 0 && reopened.Load(sizes).ContainsKey(exactPath),
+                "Expired archive records are deleted while active records remain");
+
+            // Hold completion independently of scan progress to simulate a stalled
+            // network scan without relying on network access or timing sleeps.
+            var completion = new TaskCompletionSource<FolderResult>();
+            Func<FolderResult>? scanWork = null;
+            var starts = 0;
+            var pollingScanner = new FolderScanner(work => { starts++; scanWork = work; return completion.Task; });
+            var pollingSettings = new Settings { Folders = [sizes], MinimumWidthPercent = 50, MinimumHeightPercent = 50 };
+            var initialPoll = pollingScanner.ScanAsync(pollingSettings, filterMonitors, waitForProgress: false);
+            Check(initialPoll.IsCompletedSuccessfully && initialPoll.Result.Single().IsScanning,
+                "Tray scan polling returns immediately while a scan is outstanding");
+            var completedScan = scanWork!();
+            var progressPoll = pollingScanner.ScanAsync(pollingSettings, filterMonitors, waitForProgress: false);
+            var candidates = progressPoll.Result.Single();
+            Check(progressPoll.IsCompletedSuccessfully && candidates.IsScanning && candidates.Images.Length == 2 && starts == 1,
+                "Polling publishes usable images before scan completion without starting another scan");
+            Check(WallpaperSelection.ChooseForMonitors(candidates.Images, candidates.ImageSizes, [smallMonitor, new WallpaperMonitor("large", 240, 200)],
+                50, 50, new Dictionary<string, string>()).Count == 2,
+                "Unfinished scan candidates can supply distinct wallpapers for every monitor");
+            var changedFilter = new Settings { Folders = [sizes], MinimumWidthPercent = 100, MinimumHeightPercent = 100 };
+            var stalePoll = pollingScanner.ScanAsync(changedFilter, filterMonitors, waitForProgress: false).Result.Single();
+            Check(stalePoll.IsScanning && stalePoll.Images.Length == 0 && starts == 1,
+                "Polling excludes old filter candidates while retaining the outstanding scan");
+            completion.SetResult(completedScan);
+            var finalPoll = pollingScanner.ScanAsync(pollingSettings, filterMonitors, waitForProgress: false).Result.Single();
+            Check(!finalPoll.IsScanning && finalPoll.Images.Length == 2,
+                "Polling collects the final scan result when the worker finishes");
+
+            Check(WallpaperSelection.MeetsMinimum(new Size(1920, 1080), new WallpaperMonitor("4k", 3840, 2160), 50, 50), "50 percent of 4K accepts 1920 x 1080");
+            Check(!WallpaperSelection.MeetsMinimum(new Size(1919, 1080), new WallpaperMonitor("4k", 3840, 2160), 50, 50), "Reject width one pixel below percentage threshold");
+            Check(!WallpaperSelection.MeetsMinimum(new Size(1920, 1079), new WallpaperMonitor("4k", 3840, 2160), 50, 50), "Reject height one pixel below percentage threshold");
+            Check(!WallpaperSelection.MeetsMinimum(new Size(50, 50), new WallpaperMonitor("odd", 101, 101), 50, 50), "Round fractional pixel requirements up");
+            Check(WallpaperSelection.MeetsMinimum(new Size(300, 240), smallMonitor, 150, 150), "Support percentages above 100");
+            var largeMonitor = new WallpaperMonitor("large", 240, 200);
+            var mixed = FolderScanner.Scan(sizes, true, [smallMonitor, largeMonitor], 50, 50);
+            Check(mixed.Images.Length == 2, "Retain images qualifying for at least one monitor");
+            var assignment = WallpaperSelection.ChooseForMonitors(mixed.Images, mixed.ImageSizes, [smallMonitor, largeMonitor], 50, 50, new Dictionary<string, string>());
+            Check(assignment.Count == 2 && Path.GetFileName(assignment[0]) == "exact.png" && Path.GetFileName(assignment[1]) == "large.png", "Assign smaller image to small monitor and reserve larger image for large monitor");
+            Check(WallpaperSelection.ChooseForMonitors(filtered.Images, filtered.ImageSizes, [largeMonitor, largeMonitor with { Id = "another" }], 50, 50, new Dictionary<string, string>()).Count == 0, "Keep existing wallpapers if no unique qualifying assignment exists");
+            Check(WallpaperSelection.ChooseForMonitors(["one", "two"], new Dictionary<string, Size>(), [smallMonitor, largeMonitor], 0, 0, new Dictionary<string, string>()).Distinct().Count() == 2, "Disabled percentages retain unique selection without dimensions");
+
+            var monitors = new[] { new WallpaperMonitor("one", 1920, 1080), new WallpaperMonitor("two", 3840, 2160), new WallpaperMonitor("three", 1080, 1920) };
             var previous = new Dictionary<string, string> { ["one"] = "a.jpg", ["two"] = "b.jpg", ["three"] = "c.jpg" };
             for (var i = 0; i < 100; i++)
             {
-                var chosen = WallpaperSelection.Choose(["a.jpg", "b.jpg", "c.jpg", "d.jpg", "A.JPG"], 3, previous, monitors);
+                var chosen = WallpaperSelection.ChooseForMonitors(["a.jpg", "b.jpg", "c.jpg", "d.jpg", "A.JPG"], new Dictionary<string, Size>(), monitors, 0, 0, previous);
                 Check(chosen.Count == 3 && chosen.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 3, "Unique per-monitor selection " + i);
             }
-            Check(WallpaperSelection.Choose([], 3, previous, monitors).Count == 0, "Handle empty collection");
-            Check(WallpaperSelection.Choose(["a.jpg"], 3, previous, monitors).Count == 1, "Never duplicate insufficient images");
+            Check(WallpaperSelection.ChooseForMonitors([], new Dictionary<string, Size>(), monitors, 0, 0, previous).Count == 0, "Handle empty collection");
+            Check(WallpaperSelection.ChooseForMonitors(["a.jpg"], new Dictionary<string, Size>(), monitors, 0, 0, previous).Count == 0, "Never duplicate insufficient images");
+            Check(WallpaperSelection.ChooseForMonitors(["a.jpg", "b.jpg"], new Dictionary<string, Size>(), [monitors[0]], 0, 0, previous).Single() == "b.jpg", "Prefer a different image when alternatives are available");
             using var desktop = new DesktopWallpaper();
             var connected = desktop.Monitors();
             Check(connected.Count > 0, $"Enumerate active monitors using Windows COM ({connected.Count})");
@@ -102,17 +256,85 @@ internal static class SelfTests
             using var normal = TrayIcons.Create(false);
             using var warning = TrayIcons.Create(true);
             Check(normal.Handle != IntPtr.Zero && warning.Handle != IntPtr.Zero, "Create both tray icons");
-            using var form = new SettingsForm(new Settings { Folders = [temporary, @"\\server\photos"] }, _ => { }, () => { }, normal);
+            Settings? saved = null;
+            using var form = new SettingsForm(new Settings { Folders = [temporary, @"\\server\photos"], MinimumWidthPercent = 100, MinimumHeightPercent = 80 }, updated => saved = updated, () => { }, normal, loginStartup);
             form.UpdateStatus("2 monitors • 120 images • Every 300 seconds", [FolderScanner.Scan(temporary, true)]);
-            form.Show();
+            form.ShowInForeground();
             Application.DoEvents();
+            form.WindowState = FormWindowState.Minimized;
+            form.ShowInForeground();
+            Check(form.Visible && form.WindowState == FormWindowState.Normal, "Restore settings window when opened from tray");
+            form.Hide();
+            form.ShowInForeground();
+            Check(form.Visible, "Reopen hidden settings window from tray");
+            var startupButton = (Button)form.Controls.Find("RunAtLogin", true).Single();
+            Check(startupButton.Text == "Run at login: Off", "Show disabled login startup state");
+            startupButton.PerformClick();
+            Check(loginStartup.IsEnabled && startupButton.Text == "Run at login: On", "Login button enables startup immediately");
+            startupButton.PerformClick();
+            Check(!loginStartup.IsEnabled && startupButton.Text == "Run at login: Off", "Login button disables startup immediately");
+            Check(((NumericUpDown)form.Controls.Find("MinimumWidthPercent", true).Single()).Value == 100
+                && ((NumericUpDown)form.Controls.Find("MinimumHeightPercent", true).Single()).Value == 80, "Display configured size thresholds");
+            ((NumericUpDown)form.Controls.Find("MinimumWidthPercent", true).Single()).Value = 50;
+            ((NumericUpDown)form.Controls.Find("MinimumHeightPercent", true).Single()).Value = 75;
+            var retentionInput = (NumericUpDown)form.Controls.Find("MissingImageRetentionDays", true).Single();
+            Check(retentionInput.Value == 7, "Show the default seven-day archive period");
+            retentionInput.Value = 14;
+            ((Button)form.Controls.Find("SaveSettings", true).Single()).PerformClick();
+            Check(saved?.MinimumWidthPercent == 50 && saved.MinimumHeightPercent == 75, "Save edited width and height percentages from settings window");
+            Check(saved?.MissingImageRetentionDays == 14, "Save the edited archive period from the settings window");
+            IEnumerable<Control> Descendants(Control root)
+            {
+                foreach (Control child in root.Controls)
+                {
+                    yield return child;
+                    foreach (var descendant in Descendants(child)) yield return descendant;
+                }
+            }
+            bool InteractiveControlsFit(Control root) => Descendants(root)
+                .Where(control => control.Visible && control is Button or NumericUpDown or TextBox or CheckBox)
+                .All(control =>
+                {
+                    var bounds = control.RectangleToScreen(control.ClientRectangle);
+                    for (var parent = control.Parent; parent != null; parent = parent.Parent)
+                        if (!parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds)) return false;
+                    return true;
+                });
+            Check(InteractiveControlsFit(form), "Settings buttons and inputs fit within their containers");
             using var preview = new Bitmap(form.Width, form.Height);
             form.DrawToBitmap(preview, new Rectangle(0, 0, form.Width, form.Height));
             preview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-settings.png"));
+            form.Size = form.MinimumSize;
+            Application.DoEvents();
+            using var compactPreview = new Bitmap(form.Width, form.Height);
+            form.DrawToBitmap(compactPreview, new Rectangle(Point.Empty, form.Size));
+            compactPreview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-settings-compact.png"));
+            Check(InteractiveControlsFit(form), "Settings buttons and inputs remain fully visible at minimum window size");
+            using var pathDialog = SettingsForm.CreatePathDialog(form.Font);
+            pathDialog.Show();
+            Application.DoEvents();
+            Check(InteractiveControlsFit(pathDialog), "Folder path dialog buttons and input fit without clipping");
+            using var dialogPreview = new Bitmap(pathDialog.Width, pathDialog.Height);
+            pathDialog.DrawToBitmap(dialogPreview, new Rectangle(Point.Empty, pathDialog.Size));
+            dialogPreview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-folder-dialog.png"));
+            pathDialog.Close();
+            using var detailsDialog = SettingsForm.CreateFolderDetailsDialog(missingResult, form.Font);
+            detailsDialog.Show();
+            Application.DoEvents();
+            Check(((TextBox)detailsDialog.Controls.Find("FolderDiagnosticText", true).Single()).Text.Contains("Windows error 3"), "Folder details view shows copyable error diagnostics");
+            Check(InteractiveControlsFit(detailsDialog), "Folder diagnostics dialog controls fit without clipping");
+            using var detailsPreview = new Bitmap(detailsDialog.Width, detailsDialog.Height);
+            detailsDialog.DrawToBitmap(detailsPreview, new Rectangle(Point.Empty, detailsDialog.Size));
+            detailsPreview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-folder-diagnostics.png"));
+            detailsDialog.Close();
             form.Hide();
             Check(true, "Construct and render settings window");
             File.WriteAllLines(Path.Combine(Path.GetTempPath(), "WallpaperChanger-self-test.txt"), [$"PASS: {passed.Count(p => !p.StartsWith("SKIPPED"))} checks; {passed.Count(p => p.StartsWith("SKIPPED"))} skipped. No wallpapers were changed.", .. passed]);
         }
-        finally { Directory.Delete(temporary, true); }
+        finally
+        {
+            Directory.Delete(temporary, true);
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(startupTestKey, throwOnMissingSubKey: false);
+        }
     }
 }

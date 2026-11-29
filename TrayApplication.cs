@@ -3,7 +3,8 @@ namespace WallpaperChanger;
 internal sealed class TrayApplication : ApplicationContext
 {
     private Settings settings;
-    private readonly FolderScanner scanner = new();
+    private readonly ImageCatalog catalog = ImageCatalog.ForCurrentUser();
+    private readonly FolderScanner scanner;
     private readonly NotifyIcon tray;
     private readonly Icon normalIcon = TrayIcons.Create(false);
     private readonly Icon warningIcon = TrayIcons.Create(true);
@@ -13,12 +14,16 @@ internal sealed class TrayApplication : ApplicationContext
     private readonly Dictionary<string, string> current = new();
     private DateTime nextChange = DateTime.UtcNow;
     private DateTime nextScan = DateTime.MinValue;
+    private DateTime nextArchiveCleanup = DateTime.MinValue;
+    private Task? archiveCleanup;
     private bool busy, exiting, forceChange;
     private int settingsVersion;
+    private string monitorSignature = "";
     public string Status { get; private set; } = "Checking wallpaper folders…";
 
     public TrayApplication()
     {
+        scanner = new(catalog: catalog);
         string? loadError = null;
         try { settings = Settings.Load(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -33,6 +38,7 @@ internal sealed class TrayApplication : ApplicationContext
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
         tray = new NotifyIcon { Icon = normalIcon, Text = "WallpaperChanger", Visible = true, ContextMenuStrip = menu };
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowSettings(); };
+        tray.MouseDoubleClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowSettings(); };
         timer.Tick += async (_, _) => await TickAsync();
         timer.Start();
         UpdatePriority();
@@ -50,9 +56,7 @@ internal sealed class TrayApplication : ApplicationContext
         }
         BackgroundPriority.Update(settingsVisible: true);
         window.UpdateStatus(Status, folders);
-        window.Show();
-        if (window.WindowState == FormWindowState.Minimized) window.WindowState = FormWindowState.Normal;
-        window.Activate();
+        window.ShowInForeground();
     }
 
     private void UpdatePriority() => BackgroundPriority.Update(window is { Visible: true, WindowState: not FormWindowState.Minimized });
@@ -62,7 +66,9 @@ internal sealed class TrayApplication : ApplicationContext
         updated.Save();
         settings = updated;
         settingsVersion++;
+        folders = [];
         nextScan = DateTime.MinValue;
+        nextArchiveCleanup = DateTime.MinValue;
         nextChange = DateTime.UtcNow.AddSeconds(settings.IntervalSeconds);
         forceChange = true;
         _ = TickAsync();
@@ -81,25 +87,57 @@ internal sealed class TrayApplication : ApplicationContext
         busy = true;
         try
         {
+            if (archiveCleanup is { IsCompleted: true } finishedCleanup)
+            {
+                archiveCleanup = null;
+                await finishedCleanup;
+            }
+            if (archiveCleanup == null && DateTime.UtcNow >= nextArchiveCleanup)
+            {
+                var days = settings.MissingImageRetentionDays;
+                archiveCleanup = Task.Run(() => catalog.DeleteExpired(DateTimeOffset.UtcNow, days));
+                nextArchiveCleanup = DateTime.UtcNow.AddMinutes(1);
+            }
             var version = settingsVersion;
+            using var desktop = new DesktopWallpaper();
+            var monitors = desktop.Monitors();
+            var signature = string.Join(";", monitors.Select(monitor => $"{monitor.Id}:{monitor.Bounds}"));
+            if (signature != monitorSignature)
+            {
+                monitorSignature = signature;
+                folders = [];
+                nextScan = DateTime.MinValue;
+                forceChange = true;
+            }
             if (DateTime.UtcNow >= nextScan)
             {
-                var results = await scanner.ScanAsync(settings);
+                var results = await scanner.ScanAsync(settings, monitors, waitForProgress: false);
                 if (exiting || version != settingsVersion) return;
+                if (folders.Any(folder => folder.IsScanning) && results.All(folder => !folder.IsScanning)) forceChange = true;
                 folders = results;
-                nextScan = DateTime.UtcNow.AddSeconds(30);
+                nextScan = DateTime.UtcNow.AddSeconds(folders.Any(folder => folder.IsScanning) ? 5 : 30);
             }
-            tray.Icon = folders.Any(f => !f.Available) ? warningIcon : normalIcon;
-            tray.Text = folders.Any(f => !f.Available) ? "WallpaperChanger — folder unavailable" : "WallpaperChanger";
+            var needsAttention = folders.Any(f => f.HasWarnings || (!f.Available && !f.IsScanning));
+            tray.Icon = needsAttention ? warningIcon : normalIcon;
+            tray.Text = needsAttention ? "WallpaperChanger — folder needs attention" : "WallpaperChanger";
             if (settings.Folders.Count == 0) Status = "Add a folder to start your wallpaper collection.";
             else if (forceChange || DateTime.UtcNow >= nextChange)
             {
                 forceChange = false;
-                Rotate();
-                nextChange = DateTime.UtcNow.AddSeconds(settings.IntervalSeconds);
+                var rotationHandled = Rotate(desktop, monitors);
+                // Retry promptly as new candidates arrive, rather than waiting
+                // an entire rotation interval after an initially empty scan.
+                var waitingForImages = !rotationHandled && folders.Any(folder => folder.IsScanning);
+                nextChange = DateTime.UtcNow.AddSeconds(waitingForImages ? 1 : settings.IntervalSeconds);
+                if (waitingForImages && nextScan > nextChange) nextScan = nextChange;
             }
-            var availability = folders.Count(f => !f.Available);
-            window?.UpdateStatus(Status + (availability > 0 ? $"  •  {availability} folder(s) unavailable; retrying every 30 seconds." : ""), folders);
+            var availability = folders.Count(f => !f.Available && !f.IsScanning);
+            var warnings = folders.Count(f => f.Available && f.HasWarnings);
+            var scanning = folders.Count(f => f.IsScanning);
+            window?.UpdateStatus(Status
+                + (availability > 0 ? $"  •  {availability} folder(s) unavailable. Open Folder details for the error." : "")
+                + (warnings > 0 ? $"  •  {warnings} folder(s) have skipped contents. Open Folder details." : "")
+                + (scanning > 0 ? $"  •  {scanning} folder(s) still scanning in the background." : ""), folders);
         }
         catch (Exception ex)
         {
@@ -111,17 +149,15 @@ internal sealed class TrayApplication : ApplicationContext
         finally { busy = false; }
     }
 
-    private void Rotate()
+    private bool Rotate(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors)
     {
-        using var desktop = new DesktopWallpaper();
-        var monitors = desktop.Monitors();
-        if (monitors.Count == 0) { Status = "No active monitors found. Retrying automatically."; return; }
+        if (monitors.Count == 0) { Status = "No active monitors found. Retrying automatically."; return true; }
         var covered = FullscreenWindows.CoveredMonitors(monitors);
         var available = monitors.Where(monitor => !covered.Contains(monitor.Id)).ToArray();
         if (available.Length == 0)
         {
             Status = "Wallpapers paused: fullscreen apps cover every monitor. Checking again at the next rotation.";
-            return;
+            return true;
         }
         // Reserve the actual wallpapers of paused screens, including those set
         // outside this process, so rotating other screens cannot duplicate them.
@@ -129,12 +165,22 @@ internal sealed class TrayApplication : ApplicationContext
             .Select(monitor => desktop.Get(monitor.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var images = folders.SelectMany(f => f.Images).Distinct(StringComparer.OrdinalIgnoreCase)
             .Where(image => !reserved.Contains(image)).ToArray();
-        if (images.Length < available.Length)
+        var sizes = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
+        foreach (var folder in folders)
+            foreach (var image in folder.ImageSizes) sizes[image.Key] = image.Value;
+        var selected = WallpaperSelection.ChooseForMonitors(images, sizes, available, settings.MinimumWidthPercent, settings.MinimumHeightPercent, current);
+        if (selected.Count != available.Length)
         {
-            Status = $"Found {images.Length} unreserved image(s) for {available.Length} rotating monitors. Add more images for unique wallpapers.";
-            return;
+            if (folders.Any(folder => folder.IsScanning))
+            {
+                Status = $"Scanning collection: {images.Length:N0} qualifying image(s) found so far. Waiting for images for every monitor.";
+                return false;
+            }
+            Status = $"Found {images.Length} unreserved image(s) for {available.Length} rotating monitors. Add more images"
+                + (settings.MinimumWidthPercent > 0 || settings.MinimumHeightPercent > 0 ? " or lower the minimum percentages" : "")
+                + ". Each monitor needs a distinct qualifying image.";
+            return false;
         }
-        var selected = WallpaperSelection.Choose(images, available.Length, current, available.Select(monitor => monitor.Id).ToArray());
         var failures = new List<string>();
         for (var i = 0; i < available.Length; i++)
         {
@@ -143,6 +189,7 @@ internal sealed class TrayApplication : ApplicationContext
         }
         Status = (failures.Count > 0 ? string.Join("; ", failures) : $"{available.Length} monitors • {images.Length:N0} images • Changed at {DateTime.Now:t} • Every {settings.IntervalSeconds:N0} seconds")
             + (covered.Count > 0 ? $" • {covered.Count} monitor(s) paused for fullscreen apps" : "");
+        return true;
     }
 
     protected override void ExitThreadCore()

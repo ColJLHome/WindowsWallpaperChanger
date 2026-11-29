@@ -11,10 +11,20 @@ internal static class Program
             SelfTests.Run();
             return;
         }
+        if (args.Length == 3 && args[0] == "--diagnose-folder")
+        {
+            var settings = Settings.Load();
+            settings.Folders = [Path.GetFullPath(args[1])];
+            using var desktop = new DesktopWallpaper();
+            var result = new FolderScanner().ScanAsync(settings, desktop.Monitors()).GetAwaiter().GetResult().Single();
+            File.WriteAllText(args[2], "Read-only diagnostic snapshot. This diagnostic process exits after capturing the result; the tray app's scan runs independently.\r\n\r\n" + result.Diagnostics);
+            return;
+        }
         using var mutex = new Mutex(true, @"Local\WallpaperChanger.Desktop", out var first);
         if (!first)
         {
-            MessageBox.Show("WallpaperChanger is already running. Click its picture-frame icon in the system tray.", "WallpaperChanger");
+            if (!args.Contains("--startup"))
+                MessageBox.Show("WallpaperChanger is already running. Click its picture-frame icon in the system tray.", "WallpaperChanger");
             return;
         }
         Application.Run(new TrayApplication());

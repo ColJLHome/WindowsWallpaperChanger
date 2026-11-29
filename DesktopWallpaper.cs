@@ -52,19 +52,43 @@ internal sealed class DesktopWallpaper : IDisposable
 
 internal static class WallpaperSelection
 {
-    public static List<string> Choose(IEnumerable<string> images, int count, IReadOnlyDictionary<string, string> previous, IReadOnlyList<string> monitors)
+    public static bool MeetsMinimum(Size image, WallpaperMonitor monitor, int widthPercent, int heightPercent) =>
+        (long)image.Width * 100 >= (long)monitor.Width * widthPercent
+        && (long)image.Height * 100 >= (long)monitor.Height * heightPercent;
+
+    // Match images to monitors, reassigning earlier choices when a larger screen
+    // needs an image that a smaller screen could replace with another candidate.
+    public static List<string> ChooseForMonitors(IEnumerable<string> images, IReadOnlyDictionary<string, Size> sizes,
+        IReadOnlyList<WallpaperMonitor> monitors, int widthPercent, int heightPercent, IReadOnlyDictionary<string, string> previous)
     {
-        var pool = images.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        Random.Shared.Shuffle(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(pool));
-        var chosen = new List<string>();
-        for (var i = 0; i < count && pool.Count > 0; i++)
+        var pool = images.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var candidates = monitors.Select(monitor =>
         {
-            previous.TryGetValue(monitors[i], out var old);
-            var index = pool.FindIndex(p => !string.Equals(p, old, StringComparison.OrdinalIgnoreCase));
-            if (index < 0) index = 0;
-            chosen.Add(pool[index]);
-            pool.RemoveAt(index);
+            var eligible = pool.Where(path => (widthPercent == 0 && heightPercent == 0)
+                || (sizes.TryGetValue(path, out var size) && MeetsMinimum(size, monitor, widthPercent, heightPercent))).ToArray();
+            Random.Shared.Shuffle(eligible);
+            previous.TryGetValue(monitor.Id, out var old);
+            return eligible.OrderBy(path => string.Equals(path, old, StringComparison.OrdinalIgnoreCase)).ToArray();
+        }).ToArray();
+        var owners = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var chosen = new string[monitors.Count];
+        bool Assign(int monitor, HashSet<string> visited)
+        {
+            foreach (var path in candidates[monitor])
+            {
+                if (!visited.Add(path)) continue;
+                if (!owners.TryGetValue(path, out var owner) || Assign(owner, visited))
+                {
+                    owners[path] = monitor;
+                    chosen[monitor] = path;
+                    return true;
+                }
+            }
+            return false;
         }
-        return chosen;
+        foreach (var index in Enumerable.Range(0, monitors.Count).OrderBy(index => candidates[index].Length))
+            if (!Assign(index, new HashSet<string>(StringComparer.OrdinalIgnoreCase))) return [];
+        return chosen.ToList();
     }
+
 }
