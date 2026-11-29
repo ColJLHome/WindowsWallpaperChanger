@@ -14,16 +14,19 @@ internal sealed class FolderScanProgress
     private readonly Stopwatch elapsed = Stopwatch.StartNew();
     private readonly List<string> images = [];
     private readonly Dictionary<string, Size> sizes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Size> cached = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Size?> cached = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> issues = [];
     private bool rootAccessible;
     private int foldersChecked, imagesChecked, tooSmall, unreadable, folderErrors;
     private string operation = "Starting scan", currentPath;
 
-    public FolderScanProgress(string path, bool recursive)
+    public FolderScanProgress(string path, bool recursive, FolderResult? previous = null)
     {
         this.path = currentPath = path;
         this.recursive = recursive;
+        if (previous != null)
+            foreach (var image in previous.Images)
+                cached[image] = previous.ImageSizes.TryGetValue(image, out var size) ? size : null;
     }
 
     public void Operation(string description, string location)
@@ -115,7 +118,8 @@ internal sealed class FolderScanProgress
             }
             var snapshotSizes = new Dictionary<string, Size>(sizes, StringComparer.OrdinalIgnoreCase);
             if (scanning)
-                foreach (var image in cached) snapshotSizes[image.Key] = image.Value;
+                foreach (var image in cached)
+                    if (image.Value is Size size) snapshotSizes[image.Key] = size;
             return new(path, rootAccessible, scanning ? images.Concat(cached.Keys).ToArray() : images.ToArray(), summary)
             {
                 ImageSizes = snapshotSizes,

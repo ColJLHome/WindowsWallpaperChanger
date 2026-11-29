@@ -8,26 +8,51 @@ internal sealed record FolderResult(string Path, bool Available, string[] Images
     public string Diagnostics { get; init; } = "No scan diagnostics recorded yet.";
 }
 
-internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>? startScan = null, ImageCatalog? catalog = null)
+internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>? startScan = null, ImageCatalog? catalog = null, TimeProvider? clock = null)
 {
     private readonly Func<Func<FolderResult>, Task<FolderResult>> startScan = startScan ?? (scan => Task.Run(scan));
+    private readonly TimeProvider clock = clock ?? TimeProvider.System;
     private sealed record PendingScan(bool Recursive, string FilterKey, FolderScanProgress Progress, Task<FolderResult> Job);
+    private sealed record CompletedScan(bool Recursive, string FilterKey, FolderResult Result, DateTimeOffset RefreshAfter);
     private readonly Dictionary<string, PendingScan> pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CompletedScan> completed = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase) { ".jpg", ".jpeg", ".png", ".bmp" };
+
+    public void RequestRefresh()
+    {
+        foreach (var path in completed.Keys.ToArray())
+            completed[path] = completed[path] with { RefreshAfter = DateTimeOffset.MinValue };
+    }
 
     public async Task<FolderResult[]> ScanAsync(Settings settings, IReadOnlyList<WallpaperMonitor> monitors, bool waitForProgress = true)
     {
+        var configured = settings.Folders.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in completed.Keys.Where(path => !configured.Contains(path)).ToArray())
+            completed.Remove(path);
+        foreach (var path in pending.Keys.Where(path => !configured.Contains(path) && pending[path].Job.IsCompleted).ToArray())
+            pending.Remove(path);
+
         // Keep at most one outstanding scan per location, even when an SMB call stalls.
-        var jobs = settings.Folders.Select(path => ScanWithTimeoutAsync(path, settings.IncludeSubfolders, monitors, settings.MinimumWidthPercent, settings.MinimumHeightPercent, waitForProgress)).ToArray();
+        var filterKey = $"{settings.MinimumWidthPercent}:{settings.MinimumHeightPercent}:" + string.Join(";", monitors.Select(monitor => $"{monitor.Width}x{monitor.Height}"));
+        var jobs = settings.Folders.Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(path => ScanWithTimeoutAsync(path, settings.IncludeSubfolders, monitors, settings.MinimumWidthPercent, settings.MinimumHeightPercent, filterKey, waitForProgress)).ToArray();
         return await Task.WhenAll(jobs);
     }
 
-    private async Task<FolderResult> ScanWithTimeoutAsync(string path, bool recursive, IReadOnlyList<WallpaperMonitor> monitors, int widthPercent, int heightPercent, bool waitForProgress)
+    private async Task<FolderResult> ScanWithTimeoutAsync(string path, bool recursive, IReadOnlyList<WallpaperMonitor> monitors, int widthPercent, int heightPercent, string filterKey, bool waitForProgress)
     {
-        var filterKey = $"{widthPercent}:{heightPercent}:" + string.Join(";", monitors.Select(monitor => $"{monitor.Width}x{monitor.Height}"));
+        completed.TryGetValue(path, out var previous);
+        if (previous != null && (previous.Recursive != recursive || previous.FilterKey != filterKey))
+        {
+            completed.Remove(path);
+            previous = null;
+        }
         if (!pending.TryGetValue(path, out var job))
         {
-            var progress = new FolderScanProgress(path, recursive);
+            if (previous != null && clock.GetUtcNow() < previous.RefreshAfter) return previous.Result;
+            // Keep candidates usable from the instant a refresh is queued. The worker
+            // may not have loaded the catalog or reached the folder on the next poll.
+            var progress = new FolderScanProgress(path, recursive, previous?.Result);
             job = new(recursive, filterKey, progress, startScan(() => Scan(path, recursive, monitors, widthPercent, heightPercent, progress, catalog)));
             pending[path] = job;
         }
@@ -38,13 +63,18 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
             var snapshot = job.Progress.Snapshot(true);
             // A retained job may have been started with different size settings.
             // Keep its progress visible without using candidates from the old filter.
-            return job.Recursive == recursive && job.FilterKey == filterKey ? snapshot
-                : snapshot with { Images = [], ImageSizes = new Dictionary<string, Size>(), Detail = "Finishing previous scan before applying new settings" };
+            if (job.Recursive != recursive || job.FilterKey != filterKey)
+                return snapshot with { Images = [], ImageSizes = new Dictionary<string, Size>(), Detail = "Finishing previous scan before applying new settings" };
+            if (previous?.Result is { Available: true } lastResult)
+                return snapshot with { Detail = $"Refreshing ({lastResult.Images.Length:N0} images at last scan)" };
+            return snapshot.Images.Length > 0 ? snapshot : snapshot with { Detail = "Scanning…" };
         }
         pending.Remove(path);
         if (job.Recursive != recursive || job.FilterKey != filterKey)
-            return await ScanWithTimeoutAsync(path, recursive, monitors, widthPercent, heightPercent, waitForProgress);
-        return await job.Job;
+            return await ScanWithTimeoutAsync(path, recursive, monitors, widthPercent, heightPercent, filterKey, waitForProgress);
+        var result = await job.Job;
+        completed[path] = new(recursive, filterKey, result, clock.GetUtcNow().AddSeconds(30));
+        return result;
     }
 
     internal static FolderResult Scan(string path, bool recursive, IReadOnlyList<WallpaperMonitor>? monitors = null, int widthPercent = 0, int heightPercent = 0, FolderScanProgress? progress = null, ImageCatalog? catalog = null)

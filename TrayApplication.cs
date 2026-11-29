@@ -88,6 +88,7 @@ internal sealed class TrayApplication : ApplicationContext
             dialog.ShowDialog();
             if (dialog.DeletedPaths.Count == 0) return;
             deletedImages.UnionWith(dialog.DeletedPaths);
+            scanner.RequestRefresh();
             nextScan = DateTime.MinValue;
             // Query Windows again: another app may have changed a wallpaper while
             // the chooser was open. Keep every unaffected monitor unchanged.
@@ -111,6 +112,7 @@ internal sealed class TrayApplication : ApplicationContext
         settings = updated;
         settingsVersion++;
         folders = [];
+        scanner.RequestRefresh();
         nextScan = DateTime.MinValue;
         nextArchiveCleanup = DateTime.MinValue;
         nextChange = DateTime.UtcNow.AddSeconds(settings.IntervalSeconds);
@@ -121,6 +123,7 @@ internal sealed class TrayApplication : ApplicationContext
     private void RequestChange()
     {
         manualChange = true;
+        scanner.RequestRefresh();
         nextScan = DateTime.MinValue;
         _ = TickAsync();
     }
@@ -150,6 +153,7 @@ internal sealed class TrayApplication : ApplicationContext
             {
                 monitorSignature = signature;
                 folders = [];
+                scanner.RequestRefresh();
                 nextScan = DateTime.MinValue;
                 forceChange = true;
             }
@@ -158,7 +162,7 @@ internal sealed class TrayApplication : ApplicationContext
                 var results = await scanner.ScanAsync(settings, monitors, waitForProgress: false);
                 if (exiting || choosingWallpaper || version != settingsVersion) return;
                 folders = results;
-                nextScan = DateTime.UtcNow.AddSeconds(folders.Any(folder => folder.IsScanning) ? 5 : 30);
+                nextScan = DateTime.UtcNow.AddSeconds(5);
             }
             var needsAttention = folders.Any(f => f.HasWarnings || (!f.Available && !f.IsScanning));
             tray.Icon = needsAttention ? warningIcon : normalIcon;

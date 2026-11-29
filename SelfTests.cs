@@ -2,6 +2,12 @@ namespace WallpaperChanger;
 
 internal static class SelfTests
 {
+    private sealed class ScanTestClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     private sealed class ClickThroughTestOverlay : Form
     {
         protected override bool ShowWithoutActivation => true;
@@ -228,6 +234,47 @@ internal static class SelfTests
             var finalPoll = pollingScanner.ScanAsync(pollingSettings, filterMonitors, waitForProgress: false).Result.Single();
             Check(!finalPoll.IsScanning && finalPoll.Images.Length == 2,
                 "Polling collects the final scan result when the worker finishes");
+
+            var clock = new ScanTestClock();
+            var scanJobs = new List<TaskCompletionSource<FolderResult>>();
+            var multiFolderScanner = new FolderScanner(_ =>
+            {
+                var scan = new TaskCompletionSource<FolderResult>();
+                scanJobs.Add(scan);
+                return scan.Task;
+            }, clock: clock);
+            var multiFolderSettings = new Settings { Folders = [sizes, isolated], MinimumWidthPercent = 50, MinimumHeightPercent = 50 };
+            FolderResult[] PollFolders() => multiFolderScanner.ScanAsync(multiFolderSettings, filterMonitors, waitForProgress: false).GetAwaiter().GetResult();
+
+            var starting = PollFolders();
+            Check(starting.All(folder => folder.IsScanning && folder.Detail == "Scanning…") && scanJobs.Count == 2,
+                "New folder scans show progress before reporting an image count");
+            scanJobs[0].SetResult(completedScan);
+            var staggered = PollFolders();
+            Check(!staggered[0].IsScanning && staggered[0].Images.Length == 2 && staggered[1].IsScanning,
+                "A fast folder publishes its result while the other folder keeps scanning");
+            clock.Now = clock.Now.AddSeconds(25);
+            var beforeRefresh = PollFolders();
+            Check(beforeRefresh[0] == staggered[0] && beforeRefresh[1].IsScanning && scanJobs.Count == 2,
+                "Polling a slow folder does not restart a completed folder before its refresh is due");
+            clock.Now = clock.Now.AddSeconds(5);
+            var refreshing = PollFolders();
+            Check(refreshing[0].IsScanning && refreshing[0].Detail == "Refreshing (2 images at last scan)"
+                && refreshing[1].IsScanning && scanJobs.Count == 3,
+                "A due refresh keeps the last folder count visible and reuses the other folder's scan");
+            Check(WallpaperSelection.ChooseForMonitors(refreshing.SelectMany(folder => folder.Images).ToArray(),
+                refreshing[0].ImageSizes, [smallMonitor, new WallpaperMonitor("large", 240, 200)],
+                50, 50, new Dictionary<string, string>()).Count == 2,
+                "Rotation can assign wallpapers from the last completed scan before either refresh worker reports progress");
+            var stricterSettings = new Settings { Folders = [sizes, isolated], MinimumWidthPercent = 100, MinimumHeightPercent = 100 };
+            var newFilter = multiFolderScanner.ScanAsync(stricterSettings, filterMonitors, waitForProgress: false).Result;
+            Check(newFilter.All(folder => folder.IsScanning && folder.Images.Length == 0) && scanJobs.Count == 3,
+                "A changed filter excludes retained candidates without starting duplicate scans");
+            scanJobs[1].SetResult(emptyScan);
+            scanJobs[2].SetResult(new FolderResult(sizes, true, [], "0 images"));
+            var finished = PollFolders();
+            Check(!finished[0].IsScanning && finished[0].Detail == "0 images" && finished[1] == emptyScan,
+                "A completed refresh can replace the last count with a confirmed zero");
 
             Check(WallpaperSelection.MeetsMinimum(new Size(1920, 1080), new WallpaperMonitor("4k", 3840, 2160), 50, 50), "50 percent of 4K accepts 1920 x 1080");
             Check(!WallpaperSelection.MeetsMinimum(new Size(1919, 1080), new WallpaperMonitor("4k", 3840, 2160), 50, 50), "Reject width one pixel below percentage threshold");
