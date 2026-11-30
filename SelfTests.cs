@@ -164,6 +164,9 @@ internal static class SelfTests
             Check(roundTrip.MinimumWidthPercent == 100 && roundTrip.MinimumHeightPercent == 80, "Persist both dimension thresholds");
             var legacy = System.Text.Json.JsonSerializer.Deserialize<Settings>("{}")!;
             Check(legacy.MinimumWidthPercent == 0 && legacy.MinimumHeightPercent == 0, "Existing settings default to no size filter");
+            Check(legacy.TraySingleClick == TrayClickAction.ChangeWallpapers && legacy.TrayDoubleClick == TrayClickAction.OpenSettings,
+                "Existing settings use the new tray click defaults");
+            Check(!legacy.MinimizeToTray, "Existing settings keep normal taskbar minimization");
             var asyncResult = Task.Run(async () => await new FolderScanner().ScanAsync(new Settings { Folders = [sizes], MinimumWidthPercent = 50, MinimumHeightPercent = 50 }, filterMonitors)).GetAwaiter().GetResult();
             Check(asyncResult.Single().Images.Length == 2, "Background scans apply configured size thresholds");
 
@@ -289,6 +292,15 @@ internal static class SelfTests
             Check(WallpaperSelection.ChooseForMonitors(filtered.Images, filtered.ImageSizes, [largeMonitor, largeMonitor with { Id = "another" }], 50, 50, new Dictionary<string, string>()).Count == 0, "Keep existing wallpapers if no unique qualifying assignment exists");
             Check(WallpaperSelection.ChooseForMonitors(["one", "two"], new Dictionary<string, Size>(), [smallMonitor, largeMonitor], 0, 0, new Dictionary<string, string>()).Distinct().Count() == 2, "Disabled percentages retain unique selection without dimensions");
 
+            var pool = new WallpaperPool([mixed, mixed with { Images = mixed.Images.Select(path => path.ToUpperInvariant()).ToArray() }]);
+            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var old = new Dictionary<string, string> { [largeMonitor.Id] = assignment[1] };
+            Check(pool.CountAvailable(excluded) == 2 && pool.Choose([smallMonitor, largeMonitor], 50, 50, old, excluded).SequenceEqual(assignment),
+                "Indexed selection deduplicates paths and falls back to an exact assignment when a repeat is required");
+            excluded.Add(assignment[1].ToUpperInvariant());
+            Check(pool.CountAvailable(excluded) == 1 && pool.Choose([smallMonitor, largeMonitor], 50, 50, old, excluded).Count == 0,
+                "Indexed selection excludes reserved and deleted paths regardless of casing");
+
             var monitors = new[] { new WallpaperMonitor("one", 1920, 1080), new WallpaperMonitor("two", 3840, 2160), new WallpaperMonitor("three", 1080, 1920) };
             var previous = new Dictionary<string, string> { ["one"] = "a.jpg", ["two"] = "b.jpg", ["three"] = "c.jpg" };
             for (var i = 0; i < 100; i++)
@@ -304,6 +316,10 @@ internal static class SelfTests
             Check(connected.Count > 0, $"Enumerate active monitors using Windows COM ({connected.Count})");
             Check(connected.All(monitor => monitor.Width > 0 && monitor.Height > 0), "Read active monitor pixel dimensions");
             Check(connected.All(monitor => monitor.Bounds.Size == new Size(monitor.Width, monitor.Height)), "Monitor bounds retain desktop positions and pixel dimensions");
+            Check(!DisplayTopology.Matches(connected.Select(monitor => monitor with { Id = "unrecognized" }).ToArray()),
+                "Fast display check rejects unrecognized monitor identities");
+            Check(!DisplayTopology.Matches(connected.Select(monitor => monitor with { Bounds = Rectangle.Empty }).ToArray()),
+                "Fast display check rejects stale monitor positions");
             using (var fullscreen = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Bounds = connected[0].Bounds, ShowInTaskbar = false })
             {
                 fullscreen.Show();
@@ -329,12 +345,17 @@ internal static class SelfTests
             form.UpdateStatus("2 monitors • 120 images • Every 300 seconds", [FolderScanner.Scan(temporary, true)]);
             form.ShowInForeground();
             Application.DoEvents();
-            form.WindowState = FormWindowState.Minimized;
+            MinimizeWindow(form);
+            Check(form.Visible && form.WindowState == FormWindowState.Minimized, "Minimize to the taskbar by default");
             form.ShowInForeground();
             Check(form.Visible && form.WindowState == FormWindowState.Normal, "Restore settings window when opened from tray");
             form.Hide();
             form.ShowInForeground();
             Check(form.Visible, "Reopen hidden settings window from tray");
+            var tabs = form.Controls[0].Controls.OfType<TabControl>().Single();
+            Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Image size", "System tray" }),
+                "Show three settings pages with file locations first");
+            tabs.SelectedIndex = 2;
             var startupButton = (Button)form.Controls.Find("RunAtLogin", true).Single();
             Check(startupButton.Text == "Run at login: Off", "Show disabled login startup state");
             startupButton.PerformClick();
@@ -348,9 +369,44 @@ internal static class SelfTests
             var retentionInput = (NumericUpDown)form.Controls.Find("MissingImageRetentionDays", true).Single();
             Check(retentionInput.Value == 7, "Show the default seven-day archive period");
             retentionInput.Value = 14;
-            ((Button)form.Controls.Find("SaveSettings", true).Single()).PerformClick();
+            var singleClick = (ComboBox)form.Controls.Find(nameof(Settings.TraySingleClick), true).Single();
+            var doubleClick = (ComboBox)form.Controls.Find(nameof(Settings.TrayDoubleClick), true).Single();
+            var minimizeToTray = (CheckBox)form.Controls.Find(nameof(Settings.MinimizeToTray), true).Single();
+            Check(!minimizeToTray.Checked, "Minimize to system tray is unchecked by default");
+            Check(singleClick.Text == "Change wallpapers" && doubleClick.Text == "Open settings", "Display the default tray click actions");
+            singleClick.SelectedItem = singleClick.Items.Cast<object>().Single(item => item.ToString() == "Open settings");
+            doubleClick.SelectedItem = doubleClick.Items.Cast<object>().Single(item => item.ToString() == "Do nothing");
+            var saveButton = (Button)form.Controls.Find("SaveSettings", true).Single();
+            minimizeToTray.Checked = true;
+            MinimizeWindow(form);
+            Check(form.Visible && form.WindowState == FormWindowState.Minimized, "Unsaved minimize changes leave taskbar behavior in effect");
+            form.ShowInForeground();
+            saveButton.PerformClick();
             Check(saved?.MinimumWidthPercent == 50 && saved.MinimumHeightPercent == 75, "Save edited width and height percentages from settings window");
             Check(saved?.MissingImageRetentionDays == 14, "Save the edited archive period from the settings window");
+            var savedTrayActions = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(saved));
+            Check(savedTrayActions?.TraySingleClick == TrayClickAction.OpenSettings && savedTrayActions.TrayDoubleClick == TrayClickAction.DoNothing,
+                "Save and reload the selected tray click actions");
+            Check(savedTrayActions!.MinimizeToTray, "Save and reload minimize to tray");
+            using (var reopenedSettings = new SettingsForm(savedTrayActions, _ => { }, () => { }, normal, loginStartup))
+            {
+                reopenedSettings.ShowInForeground();
+                MinimizeWindow(reopenedSettings);
+                Check(!reopenedSettings.Visible, "Apply saved minimize-to-tray behavior after reopening settings");
+            }
+            form.WindowState = FormWindowState.Maximized;
+            MinimizeWindow(form);
+            Check(!form.Visible, "Minimize hides settings when minimize to tray is enabled");
+            form.ShowInForeground();
+            Check(form.Visible && form.WindowState == FormWindowState.Maximized && tabs.SelectedIndex == 2,
+                "Reopening from the tray restores the selected page and maximized window");
+            form.WindowState = FormWindowState.Normal;
+            minimizeToTray.Checked = false;
+            saveButton.PerformClick();
+            MinimizeWindow(form);
+            Check(form.Visible && form.WindowState == FormWindowState.Minimized, "Saving a disabled checkbox restores taskbar minimization");
+            form.ShowInForeground();
+            tabs.SelectedIndex = 0;
             IEnumerable<Control> Descendants(Control root)
             {
                 foreach (Control child in root.Controls)
@@ -360,12 +416,16 @@ internal static class SelfTests
                 }
             }
             bool InteractiveControlsFit(Control root) => Descendants(root)
-                .Where(control => control.Visible && control is Button or NumericUpDown or TextBox or CheckBox)
+                .Where(control => control.Visible && control is Button or NumericUpDown or TextBox or CheckBox or ComboBox)
                 .All(control =>
                 {
                     var bounds = control.RectangleToScreen(control.ClientRectangle);
                     for (var parent = control.Parent; parent != null; parent = parent.Parent)
-                        if (!parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds)) return false;
+                        if (!parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds))
+                        {
+                            Console.Error.WriteLine($"{control.Name} {bounds} in {parent.GetType().Name} {parent.RectangleToScreen(parent.ClientRectangle)}");
+                            return false;
+                        }
                     return true;
                 });
             var wallpaperPath = Path.Combine(temporary, "wallpaper-preview.png");
@@ -419,7 +479,15 @@ internal static class SelfTests
             using var compactPreview = new Bitmap(form.Width, form.Height);
             form.DrawToBitmap(compactPreview, new Rectangle(Point.Empty, form.Size));
             compactPreview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-settings-compact.png"));
-            Check(InteractiveControlsFit(form), "Settings buttons and inputs remain fully visible at minimum window size");
+            foreach (TabPage page in tabs.TabPages)
+            {
+                tabs.SelectedTab = page;
+                Application.DoEvents();
+                using var pagePreview = new Bitmap(form.Width, form.Height);
+                form.DrawToBitmap(pagePreview, new Rectangle(Point.Empty, form.Size));
+                pagePreview.Save(Path.Combine(Path.GetTempPath(), $"WallpaperChanger-settings-{page.Text.Replace(' ', '-')}.png"));
+                Check(InteractiveControlsFit(form), $"{page.Text} controls fit at minimum window size");
+            }
             using var pathDialog = SettingsForm.CreatePathDialog(form.Font);
             pathDialog.Show();
             Application.DoEvents();
@@ -447,4 +515,12 @@ internal static class SelfTests
             Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(startupTestKey, throwOnMissingSubKey: false);
         }
     }
+
+    private static void MinimizeWindow(Form form)
+    {
+        SendMessage(form.Handle, 0x0112, (IntPtr)0xF020, IntPtr.Zero); // WM_SYSCOMMAND, SC_MINIMIZE
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 }

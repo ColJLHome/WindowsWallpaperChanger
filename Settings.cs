@@ -2,8 +2,18 @@ using System.Text.Json;
 
 namespace WallpaperChanger;
 
+internal enum TrayClickAction
+{
+    DoNothing,
+    ChangeWallpapers,
+    OpenSettings
+}
+
 internal sealed class Settings
 {
+    public const TrayClickAction DefaultTraySingleClick = TrayClickAction.ChangeWallpapers;
+    public const TrayClickAction DefaultTrayDoubleClick = TrayClickAction.OpenSettings;
+
     public List<string> Folders { get; set; } = [];
     public int IntervalSeconds { get; set; } = 300;
     public bool IncludeSubfolders { get; set; } = true;
@@ -12,6 +22,9 @@ internal sealed class Settings
     public int MinimumHeightPercent { get; set; }
     public const int MaximumArchiveDays = 3650;
     public int MissingImageRetentionDays { get; set; } = 7;
+    public TrayClickAction TraySingleClick { get; set; } = DefaultTraySingleClick;
+    public TrayClickAction TrayDoubleClick { get; set; } = DefaultTrayDoubleClick;
+    public bool MinimizeToTray { get; set; }
 
     public static string DirectoryPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WallpaperChanger");
     public static string FilePath => Path.Combine(DirectoryPath, "settings.json");
@@ -25,6 +38,8 @@ internal sealed class Settings
         settings.MinimumWidthPercent = Math.Clamp(settings.MinimumWidthPercent, 0, MaximumSizePercent);
         settings.MinimumHeightPercent = Math.Clamp(settings.MinimumHeightPercent, 0, MaximumSizePercent);
         settings.MissingImageRetentionDays = Math.Clamp(settings.MissingImageRetentionDays, 1, MaximumArchiveDays);
+        if (!Enum.IsDefined(settings.TraySingleClick)) settings.TraySingleClick = DefaultTraySingleClick;
+        if (!Enum.IsDefined(settings.TrayDoubleClick)) settings.TrayDoubleClick = DefaultTrayDoubleClick;
         return settings;
     }
 

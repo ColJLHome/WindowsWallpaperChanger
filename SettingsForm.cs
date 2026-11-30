@@ -4,12 +4,21 @@ namespace WallpaperChanger;
 
 internal sealed class SettingsForm : Form
 {
+    private sealed record TrayActionOption(TrayClickAction Action, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
     private readonly ListView folderList = new() { View = View.Details, FullRowSelect = true, MultiSelect = true, Dock = DockStyle.Fill, HideSelection = false, ShowItemToolTips = true };
     private readonly NumericUpDown interval = new() { Minimum = 10, Maximum = 604800, Width = 120, ThousandsSeparator = true };
     private readonly NumericUpDown minimumWidth = new() { Name = "MinimumWidthPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
     private readonly NumericUpDown minimumHeight = new() { Name = "MinimumHeightPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
     private readonly NumericUpDown retentionDays = new() { Name = "MissingImageRetentionDays", AccessibleName = "Days to keep missing images in the catalog", Minimum = 1, Maximum = Settings.MaximumArchiveDays, Width = 110, ThousandsSeparator = true };
     private readonly CheckBox recursive = new() { Text = "Include subfolders", AutoSize = true };
+    private readonly ComboBox traySingleClick;
+    private readonly ComboBox trayDoubleClick;
+    private readonly CheckBox minimizeToTray = new() { Name = nameof(Settings.MinimizeToTray), Text = "Minimize to system tray", AutoSize = true };
+    private bool minimizeToTrayEnabled;
     private readonly Label status = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = SettingsAppearance.Muted, Margin = Padding.Empty };
     private readonly Label emptyState = new() { Text = "Your collection starts here.\nAdd a folder or a network location below.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = SettingsAppearance.Muted, BackColor = Color.White };
     private readonly Label sizeExample = SettingsAppearance.Copy("");
@@ -23,13 +32,14 @@ internal sealed class SettingsForm : Form
     {
         this.save = save;
         this.loginStartup = loginStartup ?? new LoginStartup();
+        minimizeToTrayEnabled = minimizeToTray.Checked = settings.MinimizeToTray;
         Text = "WallpaperChanger";
         Icon = icon;
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
-        MinimumSize = new Size(900, 800);
-        ClientSize = new Size(1040, 800);
+        MinimumSize = new Size(760, 720);
+        ClientSize = new Size(860, 720);
         Font = new Font("Segoe UI", 10);
         ForeColor = SettingsAppearance.Ink;
         BackColor = SettingsAppearance.Canvas;
@@ -39,7 +49,7 @@ internal sealed class SettingsForm : Form
         layout.Padding = new Padding(32, 24, 32, 24);
         Controls.Add(layout);
 
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 24) };
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 12) };
         header.RowStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.Absolute, 270));
@@ -47,22 +57,15 @@ internal sealed class SettingsForm : Form
         title.Anchor = AnchorStyles.Left;
         title.Dock = DockStyle.None;
         SettingsAppearance.AddRow(title, SettingsAppearance.Heading("WallpaperChanger", 27));
-        SettingsAppearance.AddRow(title, SettingsAppearance.Copy("A different view on every screen."));
         header.Controls.Add(title, 0, 0);
-        header.Controls.Add(new LandscapeIllustration { Dock = DockStyle.Fill, Height = 108, Margin = Padding.Empty }, 1, 0);
-        SettingsAppearance.AddRow(layout, header, SizeType.Absolute, 112);
+        header.Controls.Add(new LandscapeIllustration { Dock = DockStyle.Fill, Margin = Padding.Empty }, 1, 0);
+        SettingsAppearance.AddRow(layout, header, SizeType.Absolute, 88);
 
-        var body = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
-        body.RowStyles.Add(new(SizeType.Percent, 100));
-        body.ColumnStyles.Add(new(SizeType.Percent, 100));
-        body.ColumnStyles.Add(new(SizeType.Absolute, 28));
-        body.ColumnStyles.Add(new(SizeType.Absolute, 300));
-        SettingsAppearance.AddRow(layout, body, SizeType.Percent, 100);
-        var collection = SettingsAppearance.Stack();
-        collection.AutoSize = false;
-        body.Controls.Add(collection, 0, 0);
-        SettingsAppearance.AddRow(collection, SettingsAppearance.Heading("Your collection", 18));
-        SettingsAppearance.AddRow(collection, SettingsAppearance.Copy("Local folders and network locations"));
+        var tabs = new TabControl { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Settings pages" };
+        SettingsAppearance.AddRow(layout, tabs, SizeType.Percent, 100);
+        var collection = AddSettingsPage(tabs, "File locations");
+        var imageSize = AddSettingsPage(tabs, "Image size");
+        var systemTray = AddSettingsPage(tabs, "System tray");
         folderList.Columns.Add("Folder", 330);
         folderList.Columns.Add("Images / availability", 230);
         folderList.BackColor = Color.White;
@@ -84,11 +87,12 @@ internal sealed class SettingsForm : Form
         var folderButtons = SettingsAppearance.Flow();
         folderButtons.Controls.Add(Button("Browse…", Browse));
         folderButtons.Controls.Add(Button("Add network / path…", AddPath));
-        removeFolders = Button("Remove selected", () =>
+        removeFolders = Button("Remove", () =>
         {
             foreach (ListViewItem item in folderList.SelectedItems) folderList.Items.Remove(item);
             UpdateCollectionState();
         });
+        removeFolders.AccessibleName = "Remove selected folders";
         folderButtons.Controls.Add(removeFolders);
         folderDetails = Button("Folder details…", ShowFolderDetails);
         folderDetails.Name = "FolderDetails";
@@ -108,17 +112,31 @@ internal sealed class SettingsForm : Form
         folderList.SelectedIndexChanged += (_, _) => UpdateCollectionState();
         UpdateCollectionState();
 
-        var preferences = SettingsAppearance.Stack();
-        preferences.Dock = DockStyle.Top;
-        var preferencesViewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
-        preferencesViewport.Controls.Add(preferences);
-        preferencesViewport.ClientSizeChanged += (_, _) =>
-        {
-            foreach (var label in preferences.Controls.OfType<Label>())
-                label.MaximumSize = new Size(Math.Max(100, preferencesViewport.ClientSize.Width - 4), 0);
-        };
-        body.Controls.Add(preferencesViewport, 2, 0);
-        SettingsAppearance.AddRow(preferences, SettingsAppearance.Heading("Rotation", 18));
+        SettingsAppearance.AddRow(imageSize, SettingsAppearance.Copy("Relative to monitor resolution."));
+        var dimensions = new TableLayoutPanel { Anchor = AnchorStyles.Left, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, Margin = new Padding(0, 0, 0, 12) };
+        dimensions.Controls.Add(new Label { Text = "Width (%)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) }, 0, 0);
+        dimensions.Controls.Add(new Label { Text = "Height (%)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) }, 1, 0);
+        minimumWidth.Value = Math.Clamp(settings.MinimumWidthPercent, 0, Settings.MaximumSizePercent);
+        minimumHeight.Value = Math.Clamp(settings.MinimumHeightPercent, 0, Settings.MaximumSizePercent);
+        minimumWidth.AccessibleName = "Minimum image width as percent of monitor";
+        minimumHeight.AccessibleName = "Minimum image height as percent of monitor";
+        minimumWidth.Margin = new Padding(0, 0, 20, 0);
+        minimumHeight.Margin = Padding.Empty;
+        dimensions.Controls.Add(minimumWidth, 0, 1);
+        dimensions.Controls.Add(minimumHeight, 1, 1);
+        SettingsAppearance.AddRow(imageSize, dimensions);
+        var sizeHint = SettingsAppearance.Copy("Use 100% for full resolution or 0 for no minimum.");
+        sizeHint.MaximumSize = new Size(460, 0);
+        SettingsAppearance.AddRow(imageSize, sizeHint);
+        sizeExample.ForeColor = SettingsAppearance.Accent;
+        sizeExample.MaximumSize = new Size(460, 0);
+        sizeExample.Margin = new Padding(0, 4, 0, 22);
+        SettingsAppearance.AddRow(imageSize, sizeExample);
+        minimumWidth.ValueChanged += (_, _) => UpdateSizeExample();
+        minimumHeight.ValueChanged += (_, _) => UpdateSizeExample();
+        UpdateSizeExample();
+
+        SettingsAppearance.AddRow(imageSize, SettingsAppearance.Heading("Rotation interval", 15));
         var timing = SettingsAppearance.Flow();
         timing.Controls.Add(new Label { Text = "Every", AutoSize = true, Margin = new Padding(0, 3, 8, 0) });
         interval.Value = settings.IntervalSeconds;
@@ -127,33 +145,20 @@ internal sealed class SettingsForm : Form
         interval.Margin = new Padding(0, 0, 8, 0);
         timing.Controls.Add(interval);
         timing.Controls.Add(new Label { Text = "seconds", AutoSize = true, Padding = new Padding(0, 3, 0, 0), ForeColor = SettingsAppearance.Muted });
-        SettingsAppearance.AddRow(preferences, timing);
-        var minimumInterval = SettingsAppearance.Copy("Minimum interval: 10 seconds");
-        minimumInterval.Margin = new Padding(0, 8, 0, 20);
-        SettingsAppearance.AddRow(preferences, minimumInterval);
-        SettingsAppearance.AddRow(preferences, SettingsAppearance.Heading("Image size", 18));
-        SettingsAppearance.AddRow(preferences, SettingsAppearance.Copy("Percentage of monitor resolution."));
-        var dimensions = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, 12) };
-        dimensions.ColumnStyles.Add(new(SizeType.Percent, 50));
-        dimensions.ColumnStyles.Add(new(SizeType.Percent, 50));
-        dimensions.Controls.Add(new Label { Text = "Width (%)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) }, 0, 0);
-        dimensions.Controls.Add(new Label { Text = "Height (%)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) }, 1, 0);
-        minimumWidth.Value = Math.Clamp(settings.MinimumWidthPercent, 0, Settings.MaximumSizePercent);
-        minimumHeight.Value = Math.Clamp(settings.MinimumHeightPercent, 0, Settings.MaximumSizePercent);
-        minimumWidth.AccessibleName = "Minimum image width as percent of monitor";
-        minimumHeight.AccessibleName = "Minimum image height as percent of monitor";
-        minimumWidth.Margin = minimumHeight.Margin = Padding.Empty;
-        dimensions.Controls.Add(minimumWidth, 0, 1);
-        dimensions.Controls.Add(minimumHeight, 1, 1);
-        SettingsAppearance.AddRow(preferences, dimensions);
-        SettingsAppearance.AddRow(preferences, SettingsAppearance.Copy("100% = full resolution.\n0 = no minimum."));
-        sizeExample.ForeColor = SettingsAppearance.Accent;
-        sizeExample.Margin = new Padding(0, 4, 0, 18);
-        SettingsAppearance.AddRow(preferences, sizeExample);
-        SettingsAppearance.AddRow(preferences, SettingsAppearance.Copy("Smaller images skipped. Files kept."));
-        minimumWidth.ValueChanged += (_, _) => UpdateSizeExample();
-        minimumHeight.ValueChanged += (_, _) => UpdateSizeExample();
-        UpdateSizeExample();
+        SettingsAppearance.AddRow(imageSize, timing);
+        var minimumInterval = SettingsAppearance.Copy("Minimum interval is 10 seconds.");
+        minimumInterval.Margin = new Padding(0, 8, 0, 0);
+        SettingsAppearance.AddRow(imageSize, minimumInterval);
+
+        traySingleClick = AddTrayAction(systemTray, "Single-click", nameof(Settings.TraySingleClick), settings.TraySingleClick);
+        trayDoubleClick = AddTrayAction(systemTray, "Double-click", nameof(Settings.TrayDoubleClick), settings.TrayDoubleClick);
+        minimizeToTray.Margin = new Padding(0, 8, 0, 16);
+        SettingsAppearance.AddRow(systemTray, minimizeToTray);
+        loginButton = Button("Run at login: Off", ToggleLoginStartup);
+        loginButton.Name = "RunAtLogin";
+        SettingsAppearance.AddRow(systemTray, loginButton);
+        UpdateLoginStartup();
+        Activated += (_, _) => UpdateLoginStartup();
 
         var footer = SettingsAppearance.Stack();
         footer.Margin = new Padding(0, 24, 0, 0);
@@ -170,15 +175,41 @@ internal sealed class SettingsForm : Form
         actions.Controls.Add(saveButton);
         actions.Controls.Add(Button("Change now", change));
         actions.Controls.Add(Button("Hide to tray", Hide));
-        loginButton = Button("Run at login: Off", ToggleLoginStartup);
-        loginButton.Name = "RunAtLogin";
-        actions.Controls.Add(loginButton);
-        UpdateLoginStartup();
-        Activated += (_, _) => UpdateLoginStartup();
         SettingsAppearance.AddRow(footer, actions);
         SettingsAppearance.AddRow(layout, footer);
         FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         ResumeLayout(true);
+    }
+
+    private static TableLayoutPanel AddSettingsPage(TabControl tabs, string title)
+    {
+        var page = new TabPage(title) { BackColor = Color.White };
+        var content = SettingsAppearance.Stack();
+        content.AutoSize = false;
+        content.Padding = new Padding(20);
+        page.Controls.Add(content);
+        tabs.TabPages.Add(page);
+        return content;
+    }
+
+    private static ComboBox AddTrayAction(TableLayoutPanel preferences, string label, string name, TrayClickAction action)
+    {
+        SettingsAppearance.AddRow(preferences, new Label { Text = label, AutoSize = true, Margin = new Padding(0, 0, 0, 4) });
+        var combo = new ComboBox
+        {
+            Name = name, AccessibleName = $"Tray icon {label.ToLowerInvariant()}", DropDownStyle = ComboBoxStyle.DropDownList,
+            Anchor = AnchorStyles.Left, Width = 240, Margin = new Padding(0, 0, 0, 12)
+        };
+        TrayActionOption[] options =
+        [
+            new(TrayClickAction.ChangeWallpapers, "Change wallpapers"),
+            new(TrayClickAction.OpenSettings, "Open settings"),
+            new(TrayClickAction.DoNothing, "Do nothing")
+        ];
+        combo.Items.AddRange(options);
+        combo.SelectedItem = options.Single(option => option.Action == action);
+        SettingsAppearance.AddRow(preferences, combo);
+        return combo;
     }
 
     private void UpdateLoginStartup()
@@ -268,7 +299,7 @@ internal sealed class SettingsForm : Form
     {
         var width = (int)Math.Ceiling(3840 * minimumWidth.Value / 100);
         var height = (int)Math.Ceiling(2160 * minimumHeight.Value / 100);
-        sizeExample.Text = $"On a 4K screen:\n{width:N0} × {height:N0} px minimum";
+        sizeExample.Text = $"On a 4K screen: {width:N0} × {height:N0} px minimum";
         if (minimumWidth.Value == 0 || minimumHeight.Value == 0)
             sizeExample.Text = "Set both percentages to compare with a 4K screen.";
     }
@@ -278,6 +309,19 @@ internal sealed class SettingsForm : Form
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr window);
+
+    protected override void WndProc(ref Message message)
+    {
+        const int WmSysCommand = 0x0112;
+        const int ScMinimize = 0xF020;
+        if (minimizeToTrayEnabled && message.Msg == WmSysCommand && (message.WParam.ToInt64() & 0xFFF0) == ScMinimize)
+        {
+            Hide();
+            message.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref message);
+    }
 
     public void ShowInForeground()
     {
@@ -383,8 +427,12 @@ internal sealed class SettingsForm : Form
                 IncludeSubfolders = recursive.Checked,
                 MinimumWidthPercent = (int)minimumWidth.Value,
                 MinimumHeightPercent = (int)minimumHeight.Value,
-                MissingImageRetentionDays = (int)retentionDays.Value
+                MissingImageRetentionDays = (int)retentionDays.Value,
+                TraySingleClick = ((TrayActionOption)traySingleClick.SelectedItem!).Action,
+                TrayDoubleClick = ((TrayActionOption)trayDoubleClick.SelectedItem!).Action,
+                MinimizeToTray = minimizeToTray.Checked
             });
+            minimizeToTrayEnabled = minimizeToTray.Checked;
             status.Text = "Settings saved. Checking folders…";
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not save settings", MessageBoxButtons.OK, MessageBoxIcon.Error); }
