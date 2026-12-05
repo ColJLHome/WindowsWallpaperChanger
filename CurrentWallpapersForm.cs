@@ -10,10 +10,10 @@ internal sealed record ShownWallpaper(string MonitorId, string Label, string Pat
 internal sealed class CurrentWallpapersForm : Form
 {
     private readonly ListBox wallpapers = new() { Dock = DockStyle.Fill, IntegralHeight = false };
-    private readonly PictureBox preview = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.White };
+    private readonly PictureBox preview = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = SettingsAppearance.Sunken };
     private readonly TextBox path = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private readonly Label detail = new() { Dock = DockStyle.Fill, AutoSize = true };
-    private readonly Button delete = new() { Text = "Delete file…", AutoSize = true, Enabled = false };
+    private readonly Button delete = SettingsAppearance.Button("Delete file…", () => { });
     private int previewVersion;
     public HashSet<string> DeletedPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -43,11 +43,15 @@ internal sealed class CurrentWallpapersForm : Form
         layout.Controls.Add(path, 0, 3);
         layout.Controls.Add(detail, 0, 4);
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
-        var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var close = SettingsAppearance.Button("Close", () => { }, true);
+        close.DialogResult = DialogResult.Cancel;
         buttons.Controls.Add(close);
         buttons.Controls.Add(delete);
         layout.Controls.Add(buttons, 0, 5);
         Controls.Add(layout);
+        delete.Enabled = false;
+        detail.ForeColor = SettingsAppearance.Muted;
+        SettingsAppearance.Apply(this);
         CancelButton = close;
         wallpapers.SelectedIndexChanged += async (_, _) => await LoadPreviewAsync();
         delete.Click += (_, _) => DeleteSelected();

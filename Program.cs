@@ -6,6 +6,9 @@ internal static class Program
     private static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+#pragma warning disable WFO5001 // Dark mode is still marked experimental; it themes title bars, scrollbars, headers and menus.
+        Application.SetColorMode(SystemColorMode.Dark);
+#pragma warning restore WFO5001
         if (args.Contains("--self-test"))
         {
             SelfTests.Run();

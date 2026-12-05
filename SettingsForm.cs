@@ -9,6 +9,11 @@ internal sealed class SettingsForm : Form
         public override string ToString() => Label;
     }
 
+    private sealed record AccentOption(AccentColourMode Mode, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
     private readonly ListView folderList = new() { View = View.Details, FullRowSelect = true, MultiSelect = true, Dock = DockStyle.Fill, HideSelection = false, ShowItemToolTips = true };
     private readonly NumericUpDown interval = new() { Minimum = 10, Maximum = 604800, Width = 120, ThousandsSeparator = true };
     private readonly NumericUpDown minimumWidth = new() { Name = "MinimumWidthPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
@@ -19,8 +24,13 @@ internal sealed class SettingsForm : Form
     private readonly ComboBox trayDoubleClick;
     private readonly CheckBox minimizeToTray = new() { Name = nameof(Settings.MinimizeToTray), Text = "Minimize to system tray", AutoSize = true };
     private bool minimizeToTrayEnabled;
+    private readonly ComboBox accentColour = new()
+    {
+        Name = nameof(Settings.AccentColour), AccessibleName = "Windows accent colour", DropDownStyle = ComboBoxStyle.DropDownList,
+        Anchor = AnchorStyles.Left, Width = 280, Margin = new Padding(0)
+    };
     private readonly Label status = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = SettingsAppearance.Muted, Margin = Padding.Empty };
-    private readonly Label emptyState = new() { Text = "Your collection starts here.\nAdd a folder or a network location below.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = SettingsAppearance.Muted, BackColor = Color.White };
+    private readonly Label emptyState = new() { Text = "Your collection starts here.\nAdd a folder or a network location below.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = SettingsAppearance.Muted, BackColor = SettingsAppearance.Sunken };
     private readonly Label sizeExample = SettingsAppearance.Copy("");
     private readonly Button removeFolders;
     private readonly Button folderDetails;
@@ -56,24 +66,25 @@ internal sealed class SettingsForm : Form
         var title = SettingsAppearance.Stack();
         title.Anchor = AnchorStyles.Left;
         title.Dock = DockStyle.None;
-        SettingsAppearance.AddRow(title, SettingsAppearance.Heading("WallpaperChanger", 27));
+        SettingsAppearance.AddRow(title, SettingsAppearance.Heading("WallpaperChanger", 24));
         header.Controls.Add(title, 0, 0);
         header.Controls.Add(new LandscapeIllustration { Dock = DockStyle.Fill, Margin = Padding.Empty }, 1, 0);
         SettingsAppearance.AddRow(layout, header, SizeType.Absolute, 88);
 
-        var tabs = new TabControl { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Settings pages" };
+        var tabs = new ThemedTabControl { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Settings pages" };
         SettingsAppearance.AddRow(layout, tabs, SizeType.Percent, 100);
         var collection = AddSettingsPage(tabs, "File locations");
         var imageSize = AddSettingsPage(tabs, "Image size");
         var systemTray = AddSettingsPage(tabs, "System tray");
+        var accentPage = AddSettingsPage(tabs, "Accent colour");
         folderList.Columns.Add("Folder", 330);
         folderList.Columns.Add("Images / availability", 230);
-        folderList.BackColor = Color.White;
+        folderList.BackColor = SettingsAppearance.Sunken;
         folderList.ForeColor = SettingsAppearance.Ink;
         folderList.BorderStyle = BorderStyle.None;
         folderList.Margin = Padding.Empty;
         foreach (var folder in settings.Folders) folderList.Items.Add(new ListViewItem([folder, "Checking…"]));
-        var listSurface = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12), MinimumSize = new Size(0, 150) };
+        var listSurface = new Panel { Dock = DockStyle.Fill, BackColor = SettingsAppearance.Sunken, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12), MinimumSize = new Size(0, 150) };
         listSurface.Paint += (_, e) => { using var pen = new Pen(SettingsAppearance.Border); e.Graphics.DrawRectangle(pen, 0, 0, listSurface.Width - 1, listSurface.Height - 1); };
         listSurface.Controls.Add(folderList);
         listSurface.Controls.Add(emptyState);
@@ -128,7 +139,7 @@ internal sealed class SettingsForm : Form
         var sizeHint = SettingsAppearance.Copy("Use 100% for full resolution or 0 for no minimum.");
         sizeHint.MaximumSize = new Size(460, 0);
         SettingsAppearance.AddRow(imageSize, sizeHint);
-        sizeExample.ForeColor = SettingsAppearance.Accent;
+        sizeExample.ForeColor = SettingsAppearance.AccentText;
         sizeExample.MaximumSize = new Size(460, 0);
         sizeExample.Margin = new Padding(0, 4, 0, 22);
         SettingsAppearance.AddRow(imageSize, sizeExample);
@@ -149,6 +160,20 @@ internal sealed class SettingsForm : Form
         var minimumInterval = SettingsAppearance.Copy("Minimum interval is 10 seconds.");
         minimumInterval.Margin = new Padding(0, 8, 0, 0);
         SettingsAppearance.AddRow(imageSize, minimumInterval);
+        SettingsAppearance.AddRow(accentPage, new Label { Text = "Windows accent colour", AutoSize = true, Margin = new Padding(0, 0, 0, 4) });
+        AccentOption[] accentOptions =
+        [
+            new(AccentColourMode.FollowWallpaper, "Change with every wallpaper"),
+            new(AccentColourMode.UpdateHourly, "Change at most once an hour"),
+            new(AccentColourMode.KeepFixed, "Keep the current colour")
+        ];
+        accentColour.Items.AddRange(accentOptions);
+        accentColour.SelectedItem = accentOptions.Single(option => option.Mode == settings.AccentColour);
+        SettingsAppearance.AddRow(accentPage, accentColour);
+        var accentHelp = SettingsAppearance.Copy("Applies when Windows picks its accent colour from your wallpaper. Each new colour makes Windows redraw every open window, which uses far more CPU than changing the wallpaper itself. \"Change with every wallpaper\" is Windows' usual behaviour; the other choices restore it when you switch back.");
+        accentHelp.Margin = new Padding(0, 12, 0, 0);
+        accentHelp.MaximumSize = new Size(560, 0);
+        SettingsAppearance.AddRow(accentPage, accentHelp);
 
         traySingleClick = AddTrayAction(systemTray, "Single-click", nameof(Settings.TraySingleClick), settings.TraySingleClick);
         trayDoubleClick = AddTrayAction(systemTray, "Double-click", nameof(Settings.TrayDoubleClick), settings.TrayDoubleClick);
@@ -178,12 +203,13 @@ internal sealed class SettingsForm : Form
         SettingsAppearance.AddRow(footer, actions);
         SettingsAppearance.AddRow(layout, footer);
         FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        SettingsAppearance.Apply(this);
         ResumeLayout(true);
     }
 
     private static TableLayoutPanel AddSettingsPage(TabControl tabs, string title)
     {
-        var page = new TabPage(title) { BackColor = Color.White };
+        var page = new TabPage(title) { BackColor = SettingsAppearance.Surface, ForeColor = SettingsAppearance.Ink };
         var content = SettingsAppearance.Stack();
         content.AutoSize = false;
         content.Padding = new Padding(20);
@@ -275,7 +301,7 @@ internal sealed class SettingsForm : Form
         {
             Name = "FolderDiagnosticText", Text = result.Diagnostics, Multiline = true, ReadOnly = true,
             ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill,
-            BackColor = Color.White, ForeColor = SettingsAppearance.Ink, Margin = new Padding(0, 4, 0, 16),
+            BackColor = SettingsAppearance.Sunken, ForeColor = SettingsAppearance.Ink, Margin = new Padding(0, 4, 0, 16),
             AccessibleName = "Folder scan diagnostics"
         };
         SettingsAppearance.AddRow(content, diagnostics, SizeType.Percent, 100);
@@ -292,6 +318,8 @@ internal sealed class SettingsForm : Form
         SettingsAppearance.AddRow(content, actions);
         dialog.CancelButton = close;
         dialog.Shown += (_, _) => { diagnostics.Select(0, 0); close.Focus(); };
+        SettingsAppearance.Apply(dialog);
+        diagnostics.BackColor = SettingsAppearance.Sunken;
         return dialog;
     }
 
@@ -335,23 +363,7 @@ internal sealed class SettingsForm : Form
         SetForegroundWindow(Handle);
     }
 
-    private static Button Button(string text, Action click, bool primary = false)
-    {
-        var button = new Button
-        {
-            Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(0, 38), Padding = new Padding(12, 6, 12, 6),
-            Margin = new Padding(0, 0, 8, 8), FlatStyle = FlatStyle.Flat,
-            BackColor = primary ? SettingsAppearance.Accent : Color.White,
-            ForeColor = primary ? Color.White : SettingsAppearance.Ink,
-            UseVisualStyleBackColor = false, Cursor = Cursors.Hand
-        };
-        button.FlatAppearance.BorderColor = primary ? SettingsAppearance.Accent : SettingsAppearance.Border;
-        button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(28, 76, 99) : Color.FromArgb(225, 236, 241);
-        button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(20, 62, 83) : Color.FromArgb(207, 225, 233);
-        button.Click += (_, _) => click();
-        return button;
-    }
+    private static Button Button(string text, Action click, bool primary = false) => SettingsAppearance.Button(text, click, primary);
 
     private void Browse()
     {
@@ -398,6 +410,7 @@ internal sealed class SettingsForm : Form
         dialog.AcceptButton = add;
         dialog.CancelButton = cancel;
         dialog.Shown += (_, _) => input.Focus();
+        SettingsAppearance.Apply(dialog);
         return dialog;
     }
 
@@ -430,7 +443,8 @@ internal sealed class SettingsForm : Form
                 MissingImageRetentionDays = (int)retentionDays.Value,
                 TraySingleClick = ((TrayActionOption)traySingleClick.SelectedItem!).Action,
                 TrayDoubleClick = ((TrayActionOption)trayDoubleClick.SelectedItem!).Action,
-                MinimizeToTray = minimizeToTray.Checked
+                MinimizeToTray = minimizeToTray.Checked,
+                AccentColour = ((AccentOption)accentColour.SelectedItem!).Mode
             });
             minimizeToTrayEnabled = minimizeToTray.Checked;
             status.Text = "Settings saved. Checking folders…";
@@ -448,8 +462,8 @@ internal sealed class SettingsForm : Form
             if (result == null) continue;
             item.Tag = result;
             item.SubItems[1].Text = result.IsScanning ? result.Detail : result.Available ? result.Detail : "Unavailable — " + result.Detail;
-            item.ForeColor = result.HasWarnings || (!result.Available && !result.IsScanning) ? Color.FromArgb(155, 95, 10)
-                : result.IsScanning ? SettingsAppearance.Muted : Color.FromArgb(30, 95, 75);
+            item.ForeColor = result.HasWarnings || (!result.Available && !result.IsScanning) ? SettingsAppearance.Warn
+                : result.IsScanning ? SettingsAppearance.Muted : SettingsAppearance.Good;
             item.ToolTipText = item.Text + Environment.NewLine + result.Detail;
         }
         UpdateCollectionState();
