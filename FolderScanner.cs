@@ -8,8 +8,14 @@ internal sealed record FolderResult(string Path, bool Available, string[] Images
     public string Diagnostics { get; init; } = "No scan diagnostics recorded yet.";
 }
 
-internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>? startScan = null, ImageCatalog? catalog = null, TimeProvider? clock = null)
+// Folders are re-listed after RefreshInterval. Listing a large network folder and
+// saving its catalog costs CPU, so it runs every few minutes rather than
+// continuously. Changing settings or asking for a change refreshes at once.
+internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>? startScan = null, ImageCatalog? catalog = null, TimeProvider? clock = null,
+    TimeSpan? refreshInterval = null)
 {
+    public static readonly TimeSpan DefaultRefreshInterval = TimeSpan.FromMinutes(10);
+    private readonly TimeSpan refreshInterval = refreshInterval ?? DefaultRefreshInterval;
     private readonly Func<Func<FolderResult>, Task<FolderResult>> startScan = startScan ?? (scan => Task.Run(scan));
     private readonly TimeProvider clock = clock ?? TimeProvider.System;
     private sealed record PendingScan(bool Recursive, string FilterKey, FolderScanProgress Progress, Task<FolderResult> Job);
@@ -73,7 +79,7 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
         if (job.Recursive != recursive || job.FilterKey != filterKey)
             return await ScanWithTimeoutAsync(path, recursive, monitors, widthPercent, heightPercent, filterKey, waitForProgress);
         var result = await job.Job;
-        completed[path] = new(recursive, filterKey, result, clock.GetUtcNow().AddSeconds(30));
+        completed[path] = new(recursive, filterKey, result, clock.GetUtcNow().Add(refreshInterval));
         return result;
     }
 

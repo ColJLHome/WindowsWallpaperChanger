@@ -15,6 +15,8 @@ internal sealed class WallpaperPool
         paths = sizes.Keys.ToArray();
     }
 
+    public bool Contains(string path) => sizes.ContainsKey(path);
+
     public int CountAvailable(IReadOnlySet<string> excluded) =>
         paths.Length - excluded.Count(sizes.ContainsKey);
 

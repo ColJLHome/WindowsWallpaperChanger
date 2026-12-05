@@ -2,6 +2,8 @@ namespace WallpaperChanger;
 
 internal sealed class WallpaperStaging(string directory)
 {
+    private const string CompositeHeader = "#composite";
+    private static readonly TimeSpan PreparationTimeout = TimeSpan.FromSeconds(15);
     private readonly SemaphoreSlim copySlots = new(2, 2);
 
     internal static bool NeedsCopy(string path)
@@ -18,12 +20,47 @@ internal sealed class WallpaperStaging(string directory)
         return drive is DriveType.Network or DriveType.NoRootDirectory or DriveType.Unknown;
     }
 
-    public async Task<string> PrepareAsync(string source)
+    public Task<string> PrepareAsync(string source) =>
+        WithTimeoutAsync(cancellation => PrepareCoreAsync(source, cancellation), source);
+
+    // Reads every source image, renders one spanned wallpaper and records which
+    // original image each monitor shows. The result is a local, staged file.
+    // A composite prepared ahead of time can pass a longer timeout for slow network reads.
+    public Task<string> ComposeAsync(IReadOnlyList<CompositePart> parts, WallpaperFit fit, Color background, TimeSpan? timeout = null) =>
+        WithTimeoutAsync(async cancellation =>
+        {
+            var loaded = await Task.WhenAll(parts.Select(async part =>
+            {
+                if (part.Crop != null) return part;
+                var read = part.ReadFrom ?? part.Source;
+                if (part.Kept && string.IsNullOrEmpty(read)) return part;
+                try { return part with { Image = await ReadAsync(read, cancellation).ConfigureAwait(false) }; }
+                catch (Exception ex) when (part.Kept && ex is IOException or UnauthorizedAccessException) { return part; }
+            })).ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".jpg");
+            try
+            {
+                WallpaperComposer.Render(path, loaded, fit, background);
+                var bounds = WallpaperComposer.VirtualBounds(parts.Select(part => part.Monitor));
+                File.WriteAllLines(path + ".source", parts.Select(part => string.Join('\t', part.Monitor.Id, Format(part.Monitor.Bounds), part.Source))
+                    .Prepend($"{CompositeHeader}\t{Format(bounds)}"));
+                return path;
+            }
+            catch
+            {
+                Discard(path);
+                throw;
+            }
+        }, null, timeout);
+
+    private async Task<string> WithTimeoutAsync(Func<CancellationToken, Task<string>> work, string? source, TimeSpan? timeout = null)
     {
         using var queueCancellation = new CancellationTokenSource();
         var cancellation = queueCancellation.Token;
-        var preparation = Task.Run(() => PrepareCoreAsync(source, cancellation));
-        try { return await preparation.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false); }
+        var preparation = Task.Run(() => work(cancellation));
+        try { return await preparation.WaitAsync(timeout ?? PreparationTimeout).ConfigureAwait(false); }
         catch (TimeoutException)
         {
             queueCancellation.Cancel();
@@ -31,6 +68,14 @@ internal sealed class WallpaperStaging(string directory)
             _ = DiscardLateCopyAsync(preparation, source);
             throw new IOException("The network file took too long to prepare. The current wallpaper was kept.");
         }
+    }
+
+    private async Task<byte[]> ReadAsync(string source, CancellationToken cancellation)
+    {
+        if (!NeedsCopy(source)) return await File.ReadAllBytesAsync(source, cancellation).ConfigureAwait(false);
+        await copySlots.WaitAsync(cancellation).ConfigureAwait(false);
+        try { return await File.ReadAllBytesAsync(source, cancellation).ConfigureAwait(false); }
+        finally { copySlots.Release(); }
     }
 
     private async Task<string> PrepareCoreAsync(string source, CancellationToken cancellation)
@@ -45,7 +90,7 @@ internal sealed class WallpaperStaging(string directory)
         finally { copySlots.Release(); }
     }
 
-    private async Task DiscardLateCopyAsync(Task<string> preparation, string source)
+    private async Task DiscardLateCopyAsync(Task<string> preparation, string? source)
     {
         try
         {
@@ -74,11 +119,59 @@ internal sealed class WallpaperStaging(string directory)
         }
     }
 
-    public string OriginalPath(string path)
+    // The original image shown on a monitor. A spanned composite records one
+    // original per monitor; a staged copy records a single original.
+    public string OriginalPath(string displayed, string monitorId)
     {
-        if (!IsOwnedCopy(path)) return path;
-        try { return File.ReadAllText(path + ".source"); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ""; }
+        if (!IsOwnedCopy(displayed)) return displayed;
+        var lines = ReadSidecar(displayed);
+        if (lines == null) return "";
+        if (!IsComposite(lines)) return string.Join("", lines);
+        return CompositeEntry(lines, monitorId)?.Source ?? "";
+    }
+
+    public bool IsComposite(string displayed) => IsOwnedCopy(displayed) && ReadSidecar(displayed) is { } lines && IsComposite(lines);
+
+    // When a paused monitor keeps its picture, copy its pixels from the current
+    // composite if the monitor still occupies the same screen area.
+    public CompositeCrop? CropFor(string displayed, WallpaperMonitor monitor)
+    {
+        if (!IsOwnedCopy(displayed) || ReadSidecar(displayed) is not { } lines || !IsComposite(lines)) return null;
+        if (!TryParse(lines[0].Split('\t').ElementAtOrDefault(1), out var bounds)) return null;
+        if (CompositeEntry(lines, monitor.Id) is not { } entry || entry.Bounds != monitor.Bounds) return null;
+        var area = monitor.Bounds;
+        area.Offset(-bounds.X, -bounds.Y);
+        return new(displayed, area);
+    }
+
+    private static bool IsComposite(string[] lines) => lines.Length > 0 && lines[0].StartsWith(CompositeHeader + "\t", StringComparison.Ordinal);
+
+    private static (Rectangle Bounds, string Source)? CompositeEntry(string[] lines, string monitorId)
+    {
+        foreach (var line in lines.Skip(1))
+        {
+            var fields = line.Split('\t', 3);
+            if (fields.Length == 3 && string.Equals(fields[0], monitorId, StringComparison.OrdinalIgnoreCase) && TryParse(fields[1], out var bounds))
+                return (bounds, fields[2]);
+        }
+        return null;
+    }
+
+    private static string[]? ReadSidecar(string path)
+    {
+        try { return File.ReadAllLines(path + ".source"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private static string Format(Rectangle r) => $"{r.X},{r.Y},{r.Width},{r.Height}";
+
+    private static bool TryParse(string? text, out Rectangle rectangle)
+    {
+        rectangle = default;
+        var values = text?.Split(',');
+        if (values is not { Length: 4 } || !values.All(v => int.TryParse(v, out _))) return false;
+        rectangle = new(int.Parse(values[0]), int.Parse(values[1]), int.Parse(values[2]), int.Parse(values[3]));
+        return true;
     }
 
     public void Discard(string path)

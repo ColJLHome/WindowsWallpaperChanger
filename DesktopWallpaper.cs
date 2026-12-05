@@ -6,12 +6,16 @@ namespace WallpaperChanger;
 [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IDesktopWallpaper
 {
-    void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorId, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);
+    void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string? monitorId, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);
     [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorId);
     [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint index);
     uint GetMonitorDevicePathCount();
     [PreserveSig]
     int GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorId, out MonitorRect rect);
+    void SetBackgroundColor(uint color);
+    uint GetBackgroundColor();
+    void SetPosition(WallpaperFit position);
+    WallpaperFit GetPosition();
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -46,6 +50,24 @@ internal sealed class DesktopWallpaper : IDisposable
     }
 
     public void Set(string monitor, string image) => desktop.SetWallpaper(monitor, image);
+
+    // One call for every monitor: Windows re-themes once instead of once per monitor.
+    public void SetSpanned(string image)
+    {
+        if (desktop.GetPosition() != WallpaperFit.Span) desktop.SetPosition(WallpaperFit.Span);
+        desktop.SetWallpaper(null, image);
+    }
+
+    public WallpaperFit Position
+    {
+        get => desktop.GetPosition();
+        set { if (desktop.GetPosition() != value) desktop.SetPosition(value); }
+    }
+
+    public Color BackgroundColor
+    {
+        get { var c = desktop.GetBackgroundColor(); return Color.FromArgb((int)(c & 0xFF), (int)((c >> 8) & 0xFF), (int)((c >> 16) & 0xFF)); }
+    }
     public string Get(string monitor) => desktop.GetWallpaper(monitor);
     public void Dispose() => Marshal.ReleaseComObject(desktop);
 }

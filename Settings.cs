@@ -9,6 +9,15 @@ internal enum TrayClickAction
     OpenSettings
 }
 
+// How the Windows accent colour follows the wallpaper. Windows re-themes every
+// window whenever it picks a new accent, so updating less often saves CPU.
+internal enum AccentColourMode
+{
+    FollowWallpaper,
+    UpdateHourly,
+    KeepFixed
+}
+
 internal sealed class Settings
 {
     public const TrayClickAction DefaultTraySingleClick = TrayClickAction.ChangeWallpapers;
@@ -25,6 +34,7 @@ internal sealed class Settings
     public TrayClickAction TraySingleClick { get; set; } = DefaultTraySingleClick;
     public TrayClickAction TrayDoubleClick { get; set; } = DefaultTrayDoubleClick;
     public bool MinimizeToTray { get; set; }
+    public AccentColourMode AccentColour { get; set; } = AccentColourMode.FollowWallpaper;
 
     public static string DirectoryPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WallpaperChanger");
     public static string FilePath => Path.Combine(DirectoryPath, "settings.json");
@@ -40,6 +50,7 @@ internal sealed class Settings
         settings.MissingImageRetentionDays = Math.Clamp(settings.MissingImageRetentionDays, 1, MaximumArchiveDays);
         if (!Enum.IsDefined(settings.TraySingleClick)) settings.TraySingleClick = DefaultTraySingleClick;
         if (!Enum.IsDefined(settings.TrayDoubleClick)) settings.TrayDoubleClick = DefaultTrayDoubleClick;
+        if (!Enum.IsDefined(settings.AccentColour)) settings.AccentColour = AccentColourMode.FollowWallpaper;
         return settings;
     }
 

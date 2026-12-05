@@ -66,7 +66,7 @@ internal static class SelfTests
             Check(!WallpaperStaging.NeedsCopy(localSource) && WallpaperStaging.NeedsCopy(@"\\server\share\image.png")
                 && WallpaperStaging.NeedsCopy(@"\\?\UNC\server\share\image.png"), "Classify local and UNC paths for staging");
             var stagedImage = staging.Copy(localSource);
-            Check(File.ReadAllText(stagedImage) == "wallpaper bytes" && new WallpaperStaging(stagingDirectory).OriginalPath(stagedImage) == localSource,
+            Check(File.ReadAllText(stagedImage) == "wallpaper bytes" && new WallpaperStaging(stagingDirectory).OriginalPath(stagedImage, "any monitor") == localSource,
                 "Keep the local image bytes and recover its original path after restart");
             File.SetLastWriteTimeUtc(stagedImage, DateTime.UtcNow.AddHours(-2));
             staging.Prune(new HashSet<string> { stagedImage });
@@ -76,6 +76,110 @@ internal static class SelfTests
                 "Remove an unused staged copy and its metadata while preserving the source");
             File.Delete(localSource);
             Directory.Delete(stagingDirectory);
+
+            // Spanned composites: one image covering every monitor, each slice fitted separately.
+            var compositeFixtures = Directory.CreateDirectory(Path.Combine(temporary, "composite-fixtures")).FullName;
+            string SolidImage(string name, int width, int height, Color left, Color right)
+            {
+                var file = Path.Combine(compositeFixtures, name);
+                using var bitmap = new Bitmap(width, height);
+                using (var graphics = Graphics.FromImage(bitmap))
+                {
+                    graphics.Clear(left);
+                    using var brush = new SolidBrush(right);
+                    graphics.FillRectangle(brush, width / 2, 0, width - width / 2, height);
+                }
+                bitmap.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+                return file;
+            }
+            bool Near(Color actual, Color expected) =>
+                Math.Abs(actual.R - expected.R) < 24 && Math.Abs(actual.G - expected.G) < 24 && Math.Abs(actual.B - expected.B) < 24;
+            var leftMonitor = new WallpaperMonitor("left", 80, 40) { Bounds = new Rectangle(-80, 10, 80, 40) };
+            var rightMonitor = new WallpaperMonitor("right", 80, 60) { Bounds = new Rectangle(0, 0, 80, 60) };
+            Check(WallpaperComposer.VirtualBounds([leftMonitor, rightMonitor]) == new Rectangle(-80, 0, 160, 60), "Spanned image covers the bounding box of all monitors");
+            // Wide red|blue image on the left monitor: Fill crops its centre, Fit letterboxes it.
+            var wide = SolidImage("wide.png", 320, 40, Color.Red, Color.Blue);
+            var tall = SolidImage("tall.png", 80, 60, Color.Lime, Color.Lime);
+            var compositeStaging = new WallpaperStaging(stagingDirectory);
+            var fillComposite = compositeStaging.ComposeAsync([new(leftMonitor, wide), new(rightMonitor, tall)], WallpaperFit.Fill, Color.Black).GetAwaiter().GetResult();
+            using (var rendered = new Bitmap(fillComposite))
+            {
+                Check(rendered.Size == new Size(160, 60), "Composite matches the virtual desktop size");
+                Check(Near(rendered.GetPixel(10, 30), Color.Red) && Near(rendered.GetPixel(70, 30), Color.Blue),
+                    "Fill crops the centre of a wide image to the monitor");
+                Check(Near(rendered.GetPixel(40, 3), Color.Black), "Areas outside every monitor use the background colour");
+                Check(Near(rendered.GetPixel(120, 3), Color.Lime) && Near(rendered.GetPixel(120, 57), Color.Lime), "Second monitor fills its own bounds");
+            }
+            Check(compositeStaging.IsComposite(fillComposite) && compositeStaging.OriginalPath(fillComposite, "left") == wide
+                && compositeStaging.OriginalPath(fillComposite, "RIGHT") == tall && compositeStaging.OriginalPath(fillComposite, "gone") == "",
+                "Composite metadata records each monitor's original image");
+            var crop = compositeStaging.CropFor(fillComposite, rightMonitor);
+            Check(crop?.Area == new Rectangle(80, 0, 80, 60) && compositeStaging.CropFor(fillComposite, rightMonitor with { Bounds = new Rectangle(0, 0, 80, 61) }) == null,
+                "Reuse a kept monitor's pixels only while its screen area is unchanged");
+            var fitComposite = compositeStaging.ComposeAsync([new(leftMonitor, wide), new(rightMonitor, "", Crop: crop, Kept: true)],
+                WallpaperFit.Fit, Color.FromArgb(255, 255, 0)).GetAwaiter().GetResult();
+            using (var rendered = new Bitmap(fitComposite))
+                Check(Near(rendered.GetPixel(40, 12), Color.FromArgb(255, 255, 0)) && Near(rendered.GetPixel(10, 30), Color.Red)
+                    && Near(rendered.GetPixel(120, 30), Color.Lime), "Fit letterboxes with the background colour and copies kept pixels");
+            var missingKept = compositeStaging.ComposeAsync([new(leftMonitor, wide), new(rightMonitor, Path.Combine(temporary, "missing-kept.png"), Kept: true)],
+                WallpaperFit.Fill, Color.Black).GetAwaiter().GetResult();
+            using (var rendered = new Bitmap(missingKept))
+                Check(Near(rendered.GetPixel(120, 30), Color.Black), "An unreadable kept image shows the background instead of failing the rotation");
+            var missingFailed = false;
+            try { compositeStaging.ComposeAsync([new(leftMonitor, Path.Combine(temporary, "missing.png")), new(rightMonitor, tall)], WallpaperFit.Fill, Color.Black).GetAwaiter().GetResult(); }
+            catch (IOException) { missingFailed = true; }
+            Check(missingFailed && Directory.GetFiles(stagingDirectory).Length == 6, "A missing new image fails without leaving partial files");
+            var fitFile = Path.Combine(temporary, "fit-preference");
+            var fitPreference = new FitPreference(fitFile);
+            Check(fitPreference.Resolve(WallpaperFit.Span) == WallpaperFit.Fill && fitPreference.Resolve(WallpaperFit.Fit) == WallpaperFit.Fit
+                && new FitPreference(fitFile).Resolve(WallpaperFit.Span) == WallpaperFit.Fit, "Remember the Windows fit chosen before spanning");
+            Directory.Delete(stagingDirectory, true);
+            Directory.Delete(compositeFixtures, true);
+
+            var accentKey = startupTestKey + @"\Accent";
+            var accentRestore = Path.Combine(temporary, "accent-restore");
+            var accent = new AccentColour(accentRestore, accentKey, accentKey) { UpdateTimeout = TimeSpan.FromMilliseconds(200) };
+            int? AccentValue() { using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(accentKey); return key?.GetValue("AutoColorization") as int?; }
+            void SetAccent(string name, int value) { using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(accentKey); key.SetValue(name, value, Microsoft.Win32.RegistryValueKind.DWord); }
+            SetAccent("AutoColorization", 1);
+            SetAccent("AccentColor", 0x123456);
+            var now = DateTime.UtcNow;
+            Check(!accent.BeforeChange(AccentColourMode.FollowWallpaper, now) && AccentValue() == 1 && !File.Exists(accentRestore),
+                "Leave automatic accent colour alone while it follows every wallpaper");
+            Check(!accent.BeforeChange(AccentColourMode.KeepFixed, now) && !accent.BeforeChange(AccentColourMode.KeepFixed, now)
+                && AccentValue() == 0 && File.ReadAllLines(accentRestore)[0] == "1", "Fix the accent colour and remember the user's original choice once");
+            accent.Release();
+            Check(AccentValue() == 1 && !File.Exists(accentRestore), "Restore automatic accent colour when the option is turned off");
+            accent.BeforeChange(AccentColourMode.KeepFixed, now);
+            SetAccent("AutoColorization", 1);
+            accent.Release();
+            Check(AccentValue() == 1 && !File.Exists(accentRestore), "Keep a newer automatic choice made in Windows when the option is turned off");
+            accent.BeforeChange(AccentColourMode.KeepFixed, now);
+            SetAccent("AccentColor", 0x654321);
+            Check(!accent.BeforeChange(AccentColourMode.KeepFixed, now) && AccentValue() == 0 && !File.Exists(accentRestore),
+                "A colour picked in Windows while the accent is fixed stays and ends the app's management");
+            SetAccent("AutoColorization", 1);
+            var updating = accent.BeforeChange(AccentColourMode.UpdateHourly, now);
+            Check(updating && AccentValue() == 1, "The first hourly change lets Windows pick a new accent");
+            SetAccent("AccentColor", 0x0000ff); // Windows picks the new accent.
+            accent.AfterChangeAsync(true, now).GetAwaiter().GetResult();
+            Check(AccentValue() == 0 && File.ReadAllLines(accentRestore) is ["1", var recorded] && recorded == 0x0000ff.ToString(),
+                "After the update the accent is fixed again and the new colour is recorded");
+            Check(!accent.BeforeChange(AccentColourMode.UpdateHourly, now.AddMinutes(59)) && AccentValue() == 0, "Changes within the hour keep the accent fixed");
+            Check(accent.BeforeChange(AccentColourMode.UpdateHourly, now.AddMinutes(61)) && AccentValue() == 1, "The accent updates again after an hour");
+            accent.AfterChangeAsync(false, now.AddMinutes(61)).GetAwaiter().GetResult();
+            Check(AccentValue() == 0 && accent.BeforeChange(AccentColourMode.UpdateHourly, now.AddMinutes(62)),
+                "A failed wallpaper change fixes the accent again and retries the update next time");
+            accent.AfterChangeAsync(true, now.AddMinutes(62)).GetAwaiter().GetResult();
+            accent.Release();
+            Check(AccentValue() == 1 && !File.Exists(accentRestore), "Following every wallpaper again restores automatic accent colour");
+            using (var screen = new ScreenVisibility())
+            {
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                while (!screen.DisplayStateKnown && waited.ElapsedMilliseconds < 2000) { Application.DoEvents(); Thread.Sleep(10); }
+                Check(screen.DisplayStateKnown, "Windows reports the display power state to the tray app");
+                Check(ScreenVisibility.SessionState().Active, "The interactive session reads as connected");
+            }
             Check(!InputIdle.HasBeenIdle(30_999, 1_000), "Recent input defers automatic wallpaper changes");
             Check(InputIdle.HasBeenIdle(31_000, 1_000), "Automatic changes can run after 30 seconds of inactivity");
             Check(InputIdle.HasBeenIdle(25_000, unchecked((uint)-5_000)), "Input idle detection handles Windows tick count wraparound");
@@ -245,7 +349,7 @@ internal static class SelfTests
                 var scan = new TaskCompletionSource<FolderResult>();
                 scanJobs.Add(scan);
                 return scan.Task;
-            }, clock: clock);
+            }, clock: clock, refreshInterval: TimeSpan.FromSeconds(30));
             var multiFolderSettings = new Settings { Folders = [sizes, isolated], MinimumWidthPercent = 50, MinimumHeightPercent = 50 };
             FolderResult[] PollFolders() => multiFolderScanner.ScanAsync(multiFolderSettings, filterMonitors, waitForProgress: false).GetAwaiter().GetResult();
 
@@ -353,8 +457,8 @@ internal static class SelfTests
             form.ShowInForeground();
             Check(form.Visible, "Reopen hidden settings window from tray");
             var tabs = form.Controls[0].Controls.OfType<TabControl>().Single();
-            Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Image size", "System tray" }),
-                "Show three settings pages with file locations first");
+            Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Image size", "System tray", "Accent colour" }),
+                "Show four settings pages with file locations first");
             tabs.SelectedIndex = 2;
             var startupButton = (Button)form.Controls.Find("RunAtLogin", true).Single();
             Check(startupButton.Text == "Run at login: Off", "Show disabled login startup state");
