@@ -129,6 +129,22 @@ internal static class SelfTests
             try { compositeStaging.ComposeAsync([new(leftMonitor, Path.Combine(temporary, "missing.png")), new(rightMonitor, tall)], WallpaperFit.Fill, Color.Black).GetAwaiter().GetResult(); }
             catch (IOException) { missingFailed = true; }
             Check(missingFailed && Directory.GetFiles(stagingDirectory).Length == 6, "A missing new image fails without leaving partial files");
+            var seeThrough = Path.Combine(compositeFixtures, "see-through.png");
+            using (var bitmap = new Bitmap(40, 20))
+            {
+                using (var graphics = Graphics.FromImage(bitmap)) { graphics.Clear(Color.Transparent); graphics.FillRectangle(Brushes.Red, 0, 0, 20, 20); }
+                bitmap.Save(seeThrough, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            var forWindows = compositeStaging.PrepareForWindowsAsync(seeThrough, Color.Blue).GetAwaiter().GetResult();
+            using (var converted = new Bitmap(forWindows))
+                Check(Path.GetExtension(forWindows) == ".jpg" && converted.Size == new Size(40, 20) && Near(converted.GetPixel(5, 10), Color.Red)
+                    && Near(converted.GetPixel(35, 10), Color.Blue) && compositeStaging.OriginalPath(forWindows, "any") == seeThrough,
+                    "A PNG becomes a full-size local JPEG for Windows, with transparency over the background colour");
+            var localJpeg = Path.Combine(compositeFixtures, "photo.jpg");
+            using (var bitmap = new Bitmap(8, 8)) bitmap.Save(localJpeg, System.Drawing.Imaging.ImageFormat.Jpeg);
+            Check(compositeStaging.PrepareForWindowsAsync(localJpeg, Color.Black).GetAwaiter().GetResult() == localJpeg,
+                "A local JPEG goes to Windows unchanged");
+            compositeStaging.Discard(forWindows);
             var fitFile = Path.Combine(temporary, "fit-preference");
             var fitPreference = new FitPreference(fitFile);
             Check(fitPreference.Resolve(WallpaperFit.Span) == WallpaperFit.Fill && fitPreference.Resolve(WallpaperFit.Fit) == WallpaperFit.Fit
@@ -159,14 +175,19 @@ internal static class SelfTests
             Check(!accent.BeforeChange(AccentColourMode.KeepFixed, now) && AccentValue() == 0 && !File.Exists(accentRestore),
                 "A colour picked in Windows while the accent is fixed stays and ends the app's management");
             SetAccent("AutoColorization", 1);
+            Check(!accent.WillFollowEveryCall(AccentColourMode.UpdateHourly) && accent.WillFollowEveryCall(AccentColourMode.FollowWallpaper),
+                "Automatic accent follows every wallpaper call only in the follow mode while Windows has it on");
             var updating = accent.BeforeChange(AccentColourMode.UpdateHourly, now);
-            Check(updating && AccentValue() == 1, "The first hourly change lets Windows pick a new accent");
+            Check(updating && AccentValue() == 0, "The hourly update keeps automatic accent off until the last wallpaper call");
+            accent.BeginUpdate();
+            Check(AccentValue() == 1, "The first hourly change lets Windows pick a new accent");
             SetAccent("AccentColor", 0x0000ff); // Windows picks the new accent.
             accent.AfterChangeAsync(true, now).GetAwaiter().GetResult();
             Check(AccentValue() == 0 && File.ReadAllLines(accentRestore) is ["1", var recorded] && recorded == 0x0000ff.ToString(),
                 "After the update the accent is fixed again and the new colour is recorded");
             Check(!accent.BeforeChange(AccentColourMode.UpdateHourly, now.AddMinutes(59)) && AccentValue() == 0, "Changes within the hour keep the accent fixed");
-            Check(accent.BeforeChange(AccentColourMode.UpdateHourly, now.AddMinutes(61)) && AccentValue() == 1, "The accent updates again after an hour");
+            Check(accent.BeforeChange(AccentColourMode.UpdateHourly, now.AddMinutes(61)), "The accent updates again after an hour");
+            accent.BeginUpdate();
             accent.AfterChangeAsync(false, now.AddMinutes(61)).GetAwaiter().GetResult();
             Check(AccentValue() == 0 && accent.BeforeChange(AccentColourMode.UpdateHourly, now.AddMinutes(62)),
                 "A failed wallpaper change fixes the accent again and retries the update next time");

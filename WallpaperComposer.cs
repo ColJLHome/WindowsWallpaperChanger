@@ -45,9 +45,30 @@ internal static class WallpaperComposer
                 else if (!part.Kept) throw new InvalidDataException("No image data for " + part.Source);
             }
         }
+        Save(composite, path);
+    }
+
+    // Re-encodes one image as JPEG at its own size. Windows still applies the fit.
+    // Transparent areas show the desktop background colour, as they would on screen.
+    public static void Transcode(byte[] data, string path, Color background)
+    {
+        using var stream = new MemoryStream(data, writable: false);
+        using var image = Image.FromStream(stream, false, false);
+        ApplyOrientation(image);
+        using var opaque = new Bitmap(image.Width, image.Height, PixelFormat.Format24bppRgb);
+        using (var graphics = Graphics.FromImage(opaque))
+        {
+            graphics.Clear(background);
+            Draw(graphics, image, new Rectangle(Point.Empty, image.Size), new Rectangle(Point.Empty, image.Size));
+        }
+        Save(opaque, path);
+    }
+
+    private static void Save(Bitmap bitmap, string path)
+    {
         using var parameters = new EncoderParameters(1);
         parameters.Param[0] = new EncoderParameter(Encoder.Quality, 95L);
-        composite.Save(path, Jpeg, parameters);
+        bitmap.Save(path, Jpeg, parameters);
     }
 
     private static void DrawCrop(Graphics graphics, CompositeCrop crop, Rectangle area)

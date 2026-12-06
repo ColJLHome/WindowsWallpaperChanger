@@ -19,8 +19,22 @@ internal sealed class AccentColour(string restorePath, string desktopKeyPath = @
     // Windows picks the new accent about half a second after the change.
     public TimeSpan UpdateTimeout { get; set; } = TimeSpan.FromSeconds(3);
 
+    // True when Windows will pick a new accent after every wallpaper call in this
+    // mode. Each call then re-themes every window, so a change should use one call.
+    public bool WillFollowEveryCall(AccentColourMode mode)
+    {
+        if (mode != AccentColourMode.FollowWallpaper) return false;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(desktopKeyPath);
+            return key?.GetValue(AutomaticValue) is not 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return true; }
+    }
+
     // Call just before a wallpaper change. Returns true when Windows should pick
-    // a new accent from this wallpaper; then call AfterChangeAsync once it is set.
+    // a new accent from this wallpaper: call BeginUpdate just before the last
+    // wallpaper call, then AfterChangeAsync once the wallpaper is set.
     public bool BeforeChange(AccentColourMode mode, DateTime now)
     {
         pendingOriginal = null;
@@ -59,11 +73,22 @@ internal sealed class AccentColour(string restorePath, string desktopKeyPath = @
                 }
             }
             if (mode != AccentColourMode.UpdateHourly || now - lastUpdate < UpdatePeriod) return false;
-            key.SetValue(AutomaticValue, original, RegistryValueKind.DWord);
             pendingOriginal = original;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
+    }
+
+    // Turn automatic accent on for the next wallpaper call only.
+    public void BeginUpdate()
+    {
+        if (pendingOriginal is not { } original) return;
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(desktopKeyPath);
+            key.SetValue(AutomaticValue, original, RegistryValueKind.DWord);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
     }
 
     // Wait until Windows has picked the new accent, then fix it again. Turning

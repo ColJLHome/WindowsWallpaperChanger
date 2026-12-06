@@ -212,7 +212,7 @@ internal sealed class TrayApplication : ApplicationContext
     private DateTime NextWork()
     {
         var next = nextScan < nextChange ? nextScan : nextChange;
-        if (knownMonitors.Count > 1 && preparedRotation == null && preparedFor != nextChange && nextChange - PrepareLead < next)
+        if (knownMonitors.Count > 0 && preparedRotation == null && preparedFor != nextChange && nextChange - PrepareLead < next)
             next = nextChange - PrepareLead;
         return nextArchiveCleanup < next ? nextArchiveCleanup : next;
     }
@@ -279,7 +279,7 @@ internal sealed class TrayApplication : ApplicationContext
                     if (waitingForImages && nextScan > nextChange) nextScan = nextChange;
                 }
             }
-            else if (preparedRotation == null && preparedFor != nextChange && monitors.Count > 1
+            else if (preparedRotation == null && preparedFor != nextChange && monitors.Count > 0
                 && DateTime.UtcNow >= nextChange - PrepareLead && screen.HiddenReason() == null)
             {
                 preparedFor = nextChange; // One attempt per scheduled change.
@@ -327,10 +327,10 @@ internal sealed class TrayApplication : ApplicationContext
         reserved.UnionWith(deletedImages);
         RefreshPool();
         var imageCount = wallpaperPool.CountAvailable(reserved);
-        var spanned = monitors.Count > 1;
-        var fit = spanned ? fitPreference.Resolve(desktop.Position) : WallpaperFit.Fill;
-        var background = spanned ? desktop.BackgroundColor : Color.Black;
-        var ready = spanned ? TakePreparedRotation(monitors, available, reserved, fit, background) : null;
+        var fit = monitors.Count > 1 ? fitPreference.Resolve(desktop.Position) : WallpaperFit.Fill;
+        var background = desktop.BackgroundColor;
+        var direct = SetsEachMonitor(desktop, monitors, available.Length);
+        var ready = TakePreparedRotation(monitors, available, reserved, fit, background, direct);
         var selected = ready?.Selection
             ?? wallpaperPool.Choose(available, settings.MinimumWidthPercent, settings.MinimumHeightPercent, current, reserved);
         if (selected.Count != available.Length)
@@ -346,12 +346,18 @@ internal sealed class TrayApplication : ApplicationContext
             return RotationResult.InsufficientImages;
         }
         var version = settingsVersion;
-        if (spanned)
+        if (!direct)
             return await ApplySpannedAsync(desktop, monitors, available, selected, imageCount, onlyMonitors, waitForIdle, version, fit, background, ready?.Composite);
         var failures = new List<string>();
-        var prepared = await Task.WhenAll(selected.Select(async source =>
+        var prepared = await Task.WhenAll(selected.Select(async (source, i) =>
         {
-            try { return (Path: await staging.PrepareAsync(source), Error: (string?)null); }
+            try
+            {
+                if (ready?.Files?[i] is { } file)
+                    try { return (Path: await file, Error: (string?)null); }
+                    catch (Exception) { } // Try once more below, as for an unprepared change.
+                return (Path: await staging.PrepareForWindowsAsync(source, background), Error: (string?)null);
+            }
             catch (Exception ex) { return (Path: (string?)null, Error: ex.Message); }
         }));
         try
@@ -360,21 +366,26 @@ internal sealed class TrayApplication : ApplicationContext
             // A fullscreen window can open or move while a network copy runs.
             covered = FullscreenWindows.CoveredMonitors(monitors);
             if (waitForIdle && covered.Count == 0 && !InputIdle.CanRotate()) return DeferRotation();
-            // A spanned wallpaper from a multi-monitor layout would show only part of itself.
+            // Leaving Span would stretch the old composite across a monitor that
+            // a fullscreen app has kept. Wait for the next change instead.
+            if (desktop.Position == WallpaperFit.Span && covered.Count > 0 && monitors.Count > 1) return RotationResult.Deferred;
+            // A spanned wallpaper would show only part of itself on each monitor.
             if (desktop.Position == WallpaperFit.Span) desktop.Position = fitPreference.Stored ?? WallpaperFit.Fill;
             var updateAccent = accentColour.BeforeChange(settings.AccentColour, DateTime.UtcNow);
             var changed = 0;
+            // Monitors covered by fullscreen apps keep their wallpaper untouched.
+            var order = Enumerable.Range(0, available.Length).Where(i => !covered.Contains(available[i].Id) && prepared[i].Path != null)
+                .OrderBy(i => available[i].Bounds.Location == Point.Empty ? 1 : 0).ToArray(); // Primary last: it sets the accent.
             for (var i = 0; i < available.Length; i++)
+                if (!covered.Contains(available[i].Id) && prepared[i].Path == null)
+                    failures.Add($"Could not prepare {Path.GetFileName(selected[i])}: {prepared[i].Error}");
+            foreach (var i in order)
             {
                 var monitor = available[i];
-                if (covered.Contains(monitor.Id)) continue;
-                if (prepared[i].Path is not { } path)
-                {
-                    failures.Add($"Could not prepare {Path.GetFileName(selected[i])}: {prepared[i].Error}");
-                    continue;
-                }
+                var path = prepared[i].Path!;
                 try
                 {
+                    if (updateAccent && i == order[^1]) accentColour.BeginUpdate();
                     desktop.Set(monitor.Id, path);
                     prepared[i] = (null, null); // Windows can continue to read this copy.
                     current[monitor.Id] = selected[i];
@@ -441,6 +452,7 @@ internal sealed class TrayApplication : ApplicationContext
             var updateAccent = accentColour.BeforeChange(settings.AccentColour, DateTime.UtcNow);
             try
             {
+                if (updateAccent) accentColour.BeginUpdate();
                 desktop.SetSpanned(path);
                 path = ""; // Windows now reads this file.
             }
@@ -457,8 +469,17 @@ internal sealed class TrayApplication : ApplicationContext
         finally { if (path.Length > 0) staging.Discard(path); }
     }
 
-    private sealed record PreparedRotation(List<string> Selection, Task<string> Composite, IReadOnlyList<WallpaperMonitor> Monitors,
-        WallpaperFit Fit, Color Background, int SettingsVersion);
+    // Composite is one spanned image; Files holds one local image per monitor.
+    private sealed record PreparedRotation(List<string> Selection, Task<string>? Composite, Task<string>[]? Files,
+        IReadOnlyList<WallpaperMonitor> Monitors, WallpaperFit Fit, Color Background, int SettingsVersion);
+
+    // With automatic accent on, Windows re-themes every window after each call,
+    // so several monitors share one spanned image set in a single call. Otherwise
+    // each monitor gets its own image: Windows decoding two JPEGs costs less than
+    // the app rendering and Windows decoding one desktop-sized composite.
+    private bool SetsEachMonitor(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors, int rotating) =>
+        monitors.Count == 1 || (!accentColour.WillFollowEveryCall(settings.AccentColour)
+            && (rotating == monitors.Count || desktop.Position != WallpaperFit.Span));
 
     private void RefreshPool()
     {
@@ -473,25 +494,32 @@ internal sealed class TrayApplication : ApplicationContext
     private void PrepareAhead(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors)
     {
         DiscardPreparedRotation();
+        // A covered monitor keeps its wallpaper, so an all-monitor image would be
+        // thrown away. The change prepares only what it needs when it is due.
+        if (FullscreenWindows.CoveredMonitors(monitors).Count > 0) return;
         RefreshPool();
-        var fit = fitPreference.Resolve(desktop.Position);
+        var fit = monitors.Count > 1 ? fitPreference.Resolve(desktop.Position) : WallpaperFit.Fill;
         var background = desktop.BackgroundColor;
         var selection = wallpaperPool.Choose(monitors, settings.MinimumWidthPercent, settings.MinimumHeightPercent, current, deletedImages);
         if (selection.Count != monitors.Count) return;
-        var composite = staging.ComposeAsync(monitors.Select((monitor, i) => new CompositePart(monitor, selection[i])).ToList(), fit, background, PrepareLead);
-        preparedRotation = new(selection, composite, monitors.ToList(), fit, background, settingsVersion);
+        preparedRotation = SetsEachMonitor(desktop, monitors, monitors.Count)
+            ? new(selection, null, selection.Select(source => staging.PrepareForWindowsAsync(source, background, PrepareLead)).ToArray(),
+                monitors.ToList(), fit, background, settingsVersion)
+            : new(selection, staging.ComposeAsync(monitors.Select((monitor, i) => new CompositePart(monitor, selection[i])).ToList(), fit, background, PrepareLead),
+                null, monitors.ToList(), fit, background, settingsVersion);
     }
 
     // Use the prepared rotation only if it still matches what a fresh choice
     // would be allowed to show: every monitor rotates, nothing changed layout,
     // look or settings, and every image is still in the collection and unreserved.
     private PreparedRotation? TakePreparedRotation(IReadOnlyList<WallpaperMonitor> monitors, WallpaperMonitor[] rotating,
-        IReadOnlySet<string> reserved, WallpaperFit fit, Color background)
+        IReadOnlySet<string> reserved, WallpaperFit fit, Color background, bool direct)
     {
         var prepared = preparedRotation;
         preparedRotation = null;
         if (prepared == null) return null;
         if (prepared.SettingsVersion == settingsVersion && prepared.Fit == fit && prepared.Background == background
+            && (direct ? prepared.Files != null : prepared.Composite != null)
             && rotating.Length == monitors.Count && prepared.Monitors.SequenceEqual(monitors)
             && prepared.Selection.All(path => wallpaperPool.Contains(path) && !reserved.Contains(path)))
             return prepared;
@@ -505,8 +533,12 @@ internal sealed class TrayApplication : ApplicationContext
         preparedRotation = null;
     }
 
-    private void Discard(PreparedRotation prepared) =>
-        _ = prepared.Composite.ContinueWith(task => { if (task.IsCompletedSuccessfully) staging.Discard(task.Result); }, TaskScheduler.Default);
+    private void Discard(PreparedRotation prepared)
+    {
+        foreach (var task in prepared.Files ?? [])
+            _ = task.ContinueWith(file => { if (file.IsCompletedSuccessfully) staging.Discard(file.Result); }, TaskScheduler.Default);
+        _ = prepared.Composite?.ContinueWith(task => { if (task.IsCompletedSuccessfully) staging.Discard(task.Result); }, TaskScheduler.Default);
+    }
 
     private bool StillCurrent(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors, IReadOnlySet<string>? onlyMonitors, int version) =>
         !exiting && version == settingsVersion && !(choosingWallpaper && onlyMonitors == null)

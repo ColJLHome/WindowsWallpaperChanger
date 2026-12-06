@@ -90,3 +90,33 @@ cannot establish a 50% whole-system saving. Measure source reuse and realistic
 cache hits before building a persistent image cache. Treat a language rewrite
 or GPU renderer as a later experiment only if profiling identifies a remaining
 bottleneck large enough to pay for it.
+
+Outcome — reviewed and implemented, 6 December 2026
+Measurement: the harness now prepares inside each swap's measured window, so
+CPU covers the full cycle. Recomputed this way, the earlier "prepare 30 s
+ahead" round saved no CPU (it only moved the work); it remains for latency and
+slow network copies.
+
+Item 1: implemented. PrepareAhead skips when any monitor is covered. Covered
+monitors are left untouched: per-monitor changes skip them, and a spanned
+change copies their current pixels.
+Item 2: not implemented. Discards are rare (settings or layout changes) and
+no-op assignments need a tiny collection.
+Item 3: not implemented. All one-second tick work measured about 40 ms CPU per
+minute; manual rescans are rare and run at idle priority.
+Item 4: implemented as a hybrid. When automatic accent will not follow every
+call (hourly or fixed mode, or a manual Windows accent), each monitor gets its
+own image: JPEGs pass through, other formats are converted to a full-size
+JPEG first (Windows decodes a 4K PNG about four times more slowly). Follow
+mode keeps the single spanned call. Hourly updates set the primary monitor
+last, with automatic accent on only for that call. Span stays in use for a
+change while a covered monitor would be disturbed by leaving it.
+
+Standalone test, accent fixed, Explorer CPU per two-monitor change:
+spanned composite 0.55 s (+ about 0.28 s app render), per-monitor JPEG 0.45 s,
+per-monitor PNG 1.9-2.1 s.
+In-app full-cycle A/B (12 changes each, alternating order), accent fixed,
+Explorer + app CPU: network 0.82 s -> 0.66 s, local 0.78 s -> 0.65 s
+(about 18% less). System CPU was too noisy to rank (medians 0.71/0.80 s
+network, 1.14/0.84 s local). Hourly updates still change the accent on every
+due change (12 of 12). Follow mode is unchanged.

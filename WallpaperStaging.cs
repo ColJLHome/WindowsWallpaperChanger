@@ -20,8 +20,36 @@ internal sealed class WallpaperStaging(string directory)
         return drive is DriveType.Network or DriveType.NoRootDirectory or DriveType.Unknown;
     }
 
-    public Task<string> PrepareAsync(string source) =>
-        WithTimeoutAsync(cancellation => PrepareCoreAsync(source, cancellation), source);
+    public Task<string> PrepareAsync(string source, TimeSpan? timeout = null) =>
+        WithTimeoutAsync(cancellation => PrepareCoreAsync(source, cancellation), source, timeout);
+
+    // A local file for Windows to show on one monitor. Windows decodes a PNG
+    // several times more slowly than a JPEG and re-encodes every wallpaper as
+    // JPEG anyway, so other formats are converted to a full-size JPEG here.
+    public Task<string> PrepareForWindowsAsync(string source, Color background, TimeSpan? timeout = null)
+    {
+        if (IsJpeg(source)) return PrepareAsync(source, timeout);
+        return WithTimeoutAsync(async cancellation =>
+        {
+            var data = await ReadAsync(source, cancellation).ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".jpg");
+            try
+            {
+                WallpaperComposer.Transcode(data, path, background);
+                File.WriteAllText(path + ".source", source);
+                return path;
+            }
+            catch
+            {
+                Discard(path);
+                throw;
+            }
+        }, source, timeout);
+    }
+
+    private static bool IsJpeg(string path) => Path.GetExtension(path).ToLowerInvariant() is ".jpg" or ".jpeg";
 
     // Reads every source image, renders one spanned wallpaper and records which
     // original image each monitor shows. The result is a local, staged file.
