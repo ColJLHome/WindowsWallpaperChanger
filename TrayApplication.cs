@@ -99,13 +99,33 @@ internal sealed class TrayApplication : ApplicationContext
     {
         if (window == null || window.IsDisposed)
         {
-            window = new SettingsForm(settings, ApplySettings, RequestChange, normalIcon);
+            window = new SettingsForm(settings, ApplySettings, RequestChange, normalIcon)
+            {
+                Schedule = () => (nextChange, TimeSpan.FromSeconds(settings.IntervalSeconds))
+            };
             window.VisibleChanged += (_, _) => UpdatePriority();
             window.Resize += (_, _) => UpdatePriority();
         }
         BackgroundPriority.Update(settingsVisible: true);
         window.UpdateStatus(Status, folders);
         window.ShowInForeground();
+        try
+        {
+            using var desktop = new DesktopWallpaper();
+            RefreshNowShowing(desktop, ActiveMonitors(desktop));
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { }
+    }
+
+    private void RefreshNowShowing(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors)
+    {
+        if (window is not { IsDisposed: false, Visible: true }) return;
+        window.ShowWallpapers(monitors.Select((monitor, index) =>
+        {
+            var displayed = desktop.Get(monitor.Id);
+            return new NowShowingItem($"Monitor {index + 1}", new Size(monitor.Width, monitor.Height),
+                staging.OriginalPath(displayed, monitor.Id), staging.IsComposite(displayed) ? null : displayed);
+        }).Where(item => !string.IsNullOrWhiteSpace(item.Path)).ToArray());
     }
 
     private void UpdatePriority() => BackgroundPriority.Update(choosingWallpaper || window is { Visible: true, WindowState: not FormWindowState.Minimized });
@@ -147,6 +167,7 @@ internal sealed class TrayApplication : ApplicationContext
                 .Select(monitor => monitor.Id).ToHashSet();
             if (affected.Count > 0) await RotateAsync(desktop, monitors, affected);
             if (exiting) return;
+            RefreshNowShowing(desktop, monitors);
             window?.UpdateStatus(Status, folders);
         }
         catch (Exception ex)
@@ -248,6 +269,7 @@ internal sealed class TrayApplication : ApplicationContext
                 manualChange = false;
                 var result = await RotateAsync(desktop, monitors, waitForIdle: !requestedManually);
                 if (exiting || choosingWallpaper || version != settingsVersion) return;
+                if (result == RotationResult.Handled) RefreshNowShowing(desktop, monitors);
                 if (result != RotationResult.Deferred)
                 {
                     forceChange = false;

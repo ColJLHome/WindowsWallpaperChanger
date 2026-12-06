@@ -574,6 +574,24 @@ internal static class SelfTests
                 chooser.Close();
                 Check(File.Exists(wallpaperPath) && chooser.DeletedPaths.Count == 0, "Closing the wallpaper chooser does not delete files");
             }
+            var sunsetPath = Path.Combine(temporary, "Dawn over the lake.png");
+            using (var sunset = new Bitmap(1600, 900))
+            {
+                using var graphics = Graphics.FromImage(sunset);
+                using var sky = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, 0, 1600, 900), Color.FromArgb(44, 62, 102), Color.FromArgb(232, 150, 92), 90f);
+                graphics.FillRectangle(sky, 0, 0, 1600, 900);
+                using var hills = new SolidBrush(Color.FromArgb(31, 47, 68));
+                graphics.FillPolygon(hills, [new(0, 700), new(400, 520), new(800, 640), new(1200, 480), new(1600, 620), new(1600, 900), new(0, 900)]);
+                sunset.Save(sunsetPath);
+            }
+            form.ShowWallpapers([new("Monitor 1", new Size(2560, 1440), sunsetPath), new("Monitor 2", new Size(1920, 1200), wallpaperPath)]);
+            var tintDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (SettingsAppearance.Accent == SettingsAppearance.DefaultTintAccent && DateTime.UtcNow < tintDeadline) { Application.DoEvents(); Thread.Sleep(10); }
+            Check(SettingsAppearance.Accent != SettingsAppearance.DefaultTintAccent, "Settings window takes its accent from the first monitor's wallpaper");
+            form.ShowWallpapers([new("Monitor 1", new Size(2560, 1440), sunsetPath), new("Monitor 2", new Size(1920, 1200), Path.Combine(temporary, "missing.png"))]);
+            var loadDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (form.LoadingWallpapers && DateTime.UtcNow < loadDeadline) { Application.DoEvents(); Thread.Sleep(10); }
+            Check(!form.LoadingWallpapers, "Current wallpaper thumbnails finish loading, including a missing file");
             Check(InteractiveControlsFit(form), "Settings buttons and inputs fit within their containers");
             using var preview = new Bitmap(form.Width, form.Height);
             form.DrawToBitmap(preview, new Rectangle(0, 0, form.Width, form.Height));

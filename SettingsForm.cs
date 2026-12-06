@@ -32,6 +32,8 @@ internal sealed class SettingsForm : Form
     private readonly Label status = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = SettingsAppearance.Muted, Margin = Padding.Empty };
     private readonly Label emptyState = new() { Text = "Your collection starts here.\nAdd a folder or a network location below.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = SettingsAppearance.Muted, BackColor = SettingsAppearance.Sunken };
     private readonly Label sizeExample = SettingsAppearance.Copy("");
+    private readonly NowShowingPanel nowShowing = new();
+    private int wallpaperVersion;
     private readonly Button removeFolders;
     private readonly Button folderDetails;
     private readonly LoginStartup loginStartup;
@@ -48,28 +50,21 @@ internal sealed class SettingsForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
-        MinimumSize = new Size(760, 720);
-        ClientSize = new Size(860, 720);
+        MinimumSize = new Size(760, 790);
+        ClientSize = new Size(860, 790);
         Font = new Font("Segoe UI", 10);
         ForeColor = SettingsAppearance.Ink;
         BackColor = SettingsAppearance.Canvas;
         SuspendLayout();
         var layout = SettingsAppearance.Stack();
         layout.AutoSize = false;
-        layout.Padding = new Padding(32, 24, 32, 24);
+        layout.Padding = new Padding(32, 20, 32, 20);
         Controls.Add(layout);
 
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 12) };
-        header.RowStyles.Add(new(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new(SizeType.Absolute, 270));
-        var title = SettingsAppearance.Stack();
-        title.Anchor = AnchorStyles.Left;
-        title.Dock = DockStyle.None;
-        SettingsAppearance.AddRow(title, SettingsAppearance.Heading("WallpaperChanger", 24));
-        header.Controls.Add(title, 0, 0);
-        header.Controls.Add(new LandscapeIllustration { Dock = DockStyle.Fill, Margin = Padding.Empty }, 1, 0);
-        SettingsAppearance.AddRow(layout, header, SizeType.Absolute, 88);
+        nowShowing.Dock = DockStyle.Fill;
+        nowShowing.Margin = new Padding(0, 0, 0, 10);
+        nowShowing.AutoSize = true;
+        SettingsAppearance.AddRow(layout, nowShowing);
 
         var tabs = new ThemedTabControl { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Settings pages" };
         SettingsAppearance.AddRow(layout, tabs, SizeType.Percent, 100);
@@ -186,7 +181,7 @@ internal sealed class SettingsForm : Form
         Activated += (_, _) => UpdateLoginStartup();
 
         var footer = SettingsAppearance.Stack();
-        footer.Margin = new Padding(0, 24, 0, 0);
+        footer.Margin = new Padding(0, 14, 0, 0);
         SettingsAppearance.AddRow(footer, new Panel { Dock = DockStyle.Top, Height = 1, BackColor = SettingsAppearance.Border, Margin = new Padding(0, 0, 0, 12) });
         status.MinimumSize = new Size(0, 44);
         status.AccessibleName = "Wallpaper status";
@@ -209,10 +204,10 @@ internal sealed class SettingsForm : Form
 
     private static TableLayoutPanel AddSettingsPage(TabControl tabs, string title)
     {
-        var page = new TabPage(title) { BackColor = SettingsAppearance.Surface, ForeColor = SettingsAppearance.Ink };
+        var page = new TabPage(title) { BackColor = SettingsAppearance.Canvas, ForeColor = SettingsAppearance.Ink };
         var content = SettingsAppearance.Stack();
         content.AutoSize = false;
-        content.Padding = new Padding(20);
+        content.Padding = new Padding(0, 16, 0, 4);
         page.Controls.Add(content);
         tabs.TabPages.Add(page);
         return content;
@@ -321,6 +316,48 @@ internal sealed class SettingsForm : Form
         SettingsAppearance.Apply(dialog);
         diagnostics.BackColor = SettingsAppearance.Sunken;
         return dialog;
+    }
+
+    // The tray app supplies when the next change is due, for the countdown bar.
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Func<(DateTime NextUtc, TimeSpan Interval)>? Schedule
+    {
+        get => nowShowing.Schedule;
+        set => nowShowing.Schedule = value;
+    }
+
+    // Shows each monitor's current wallpaper and tints the window from the first one.
+    public async void ShowWallpapers(IReadOnlyList<NowShowingItem> shown)
+    {
+        if (IsDisposed || shown.SequenceEqual(nowShowing.Items)) return;
+        var version = ++wallpaperVersion;
+        LoadingWallpapers = true;
+        nowShowing.SetItems(shown);
+        for (var i = 0; i < shown.Count; i++)
+        {
+            var item = shown[i];
+            Bitmap? image = null;
+            Color? tint = null;
+            try
+            {
+                image = await Task.Run(() => CurrentWallpapersForm.LoadThumbnail(item.LocalPreview ?? item.Path));
+                if (i == 0) tint = await Task.Run(() => SettingsAppearance.DominantColour(image));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or OutOfMemoryException or ExternalException) { }
+            if (IsDisposed || version != wallpaperVersion) { image?.Dispose(); return; }
+            nowShowing.SetImage(i, image);
+            if (tint is { } colour) ApplyTint(colour);
+        }
+        LoadingWallpapers = false;
+    }
+
+    internal bool LoadingWallpapers { get; private set; }
+
+    private void ApplyTint(Color colour)
+    {
+        SettingsAppearance.SetTint(colour);
+        sizeExample.ForeColor = SettingsAppearance.AccentText;
+        Invalidate(true);
     }
 
     private void UpdateSizeExample()

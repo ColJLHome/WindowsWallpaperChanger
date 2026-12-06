@@ -2,28 +2,94 @@ using System.Drawing.Drawing2D;
 
 namespace WallpaperChanger;
 
-// "Graphite" dark palette: charcoal surfaces, soft violet primary, teal highlights.
+// "Graphite, tinted": blue-grey charcoal surfaces. The accent is taken from the
+// wallpaper currently on screen, so the window matches the desktop.
 internal static class SettingsAppearance
 {
-    public static readonly Color Canvas = ColorTranslator.FromHtml("#1C1C20");
-    public static readonly Color Surface = ColorTranslator.FromHtml("#24242A");
-    public static readonly Color Sunken = ColorTranslator.FromHtml("#19191D");
-    public static readonly Color Strip = ColorTranslator.FromHtml("#16161A");
-    public static readonly Color Ink = ColorTranslator.FromHtml("#ECECEF");
-    public static readonly Color Muted = ColorTranslator.FromHtml("#9A9AA6");
-    public static readonly Color Border = ColorTranslator.FromHtml("#2E2E36");
-    public static readonly Color ControlFill = ColorTranslator.FromHtml("#2A2A31");
-    public static readonly Color ControlBorder = ColorTranslator.FromHtml("#3A3A44");
-    public static readonly Color ControlHover = ColorTranslator.FromHtml("#34343C");
-    public static readonly Color ControlPressed = ColorTranslator.FromHtml("#3D3D46");
-    public static readonly Color Accent = ColorTranslator.FromHtml("#8B7CF6");
-    public static readonly Color AccentHover = ColorTranslator.FromHtml("#9E91F8");
-    public static readonly Color AccentPressed = ColorTranslator.FromHtml("#7A6AE8");
-    public static readonly Color AccentInk = ColorTranslator.FromHtml("#140F2E");
-    public static readonly Color AccentText = ColorTranslator.FromHtml("#B7AEFA");
-    public static readonly Color Teal = ColorTranslator.FromHtml("#2BD4C4");
-    public static readonly Color Good = ColorTranslator.FromHtml("#5FD49A");
-    public static readonly Color Warn = ColorTranslator.FromHtml("#F2B35B");
+    public static readonly Color Canvas = ColorTranslator.FromHtml("#17181B");
+    public static readonly Color Surface = ColorTranslator.FromHtml("#202226");
+    public static readonly Color Sunken = Surface; // lists sit raised on the canvas
+    public static readonly Color Strip = ColorTranslator.FromHtml("#1B1C20");
+    public static readonly Color Ink = ColorTranslator.FromHtml("#E8E6E3");
+    public static readonly Color Muted = ColorTranslator.FromHtml("#8E9097");
+    public static readonly Color Border = ColorTranslator.FromHtml("#2C2F35");
+    public static readonly Color ControlFill = ColorTranslator.FromHtml("#2A2D33");
+    public static readonly Color ControlBorder = ColorTranslator.FromHtml("#2A2D33");
+    public static readonly Color ControlHover = ColorTranslator.FromHtml("#33363D");
+    public static readonly Color ControlPressed = ColorTranslator.FromHtml("#3A3E46");
+    public static readonly Color Good = ColorTranslator.FromHtml("#9FCFA6");
+    public static readonly Color Warn = ColorTranslator.FromHtml("#E4B26A");
+    public static readonly Color DefaultTint = ColorTranslator.FromHtml("#6FB3C8");
+
+    public static Color Accent { get; private set; }
+    public static Color AccentHover { get; private set; }
+    public static Color AccentPressed { get; private set; }
+    public static Color AccentInk { get; private set; }
+    public static Color AccentText { get; private set; }
+    public static Color Selection { get; private set; }
+    public static Color SelectionInk { get; private set; }
+
+    static SettingsAppearance() { SetTint(DefaultTint); DefaultTintAccent = Accent; }
+
+    public static readonly Color DefaultTintAccent;
+
+    // Keeps the source hue but fixes saturation and lightness, so any wallpaper
+    // gives an accent that reads well on the dark surfaces with dark text on it.
+    public static void SetTint(Color source)
+    {
+        var hue = source.GetHue();
+        var saturation = source.GetSaturation();
+        if (saturation < 0.12f) { hue = DefaultTint.GetHue(); saturation = DefaultTint.GetSaturation(); }
+        saturation = Math.Clamp(saturation, 0.32f, 0.6f);
+        Accent = FromHsl(hue, saturation, 0.62f);
+        AccentHover = FromHsl(hue, saturation, 0.69f);
+        AccentPressed = FromHsl(hue, saturation, 0.55f);
+        AccentInk = FromHsl(hue, 0.5f, 0.1f);
+        AccentText = FromHsl(hue, saturation, 0.75f);
+        Selection = FromHsl(hue, 0.2f, 0.19f);
+        SelectionInk = FromHsl(hue, 0.45f, 0.88f);
+    }
+
+    // The most prominent saturated colour in an image: pixels are grouped by
+    // hue, weighted by how colourful they are, and the heaviest group averaged.
+    public static Color DominantColour(Image image)
+    {
+        using var small = new Bitmap(48, 27);
+        using (var g = Graphics.FromImage(small))
+        {
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.DrawImage(image, new Rectangle(0, 0, small.Width, small.Height));
+        }
+        var weight = new double[24];
+        var r = new double[24]; var gr = new double[24]; var b = new double[24];
+        for (var y = 0; y < small.Height; y++)
+            for (var x = 0; x < small.Width; x++)
+            {
+                var c = small.GetPixel(x, y);
+                var light = c.GetBrightness();
+                if (light < 0.12f || light > 0.92f) continue;
+                var w = c.GetSaturation() * (1 - Math.Abs(light - 0.5f));
+                var bin = (int)(c.GetHue() / 15) % 24;
+                weight[bin] += w; r[bin] += c.R * w; gr[bin] += c.G * w; b[bin] += c.B * w;
+            }
+        var best = Array.IndexOf(weight, weight.Max());
+        return weight[best] <= 0.5 ? DefaultTint
+            : Color.FromArgb((int)(r[best] / weight[best]), (int)(gr[best] / weight[best]), (int)(b[best] / weight[best]));
+    }
+
+    private static Color FromHsl(float hue, float saturation, float lightness)
+    {
+        var chroma = (1 - Math.Abs(2 * lightness - 1)) * saturation;
+        var h = hue / 60f;
+        var x = chroma * (1 - Math.Abs(h % 2 - 1));
+        var (r, g, b) = h switch
+        {
+            < 1 => (chroma, x, 0f), < 2 => (x, chroma, 0f), < 3 => (0f, chroma, x),
+            < 4 => (0f, x, chroma), < 5 => (x, 0f, chroma), _ => (chroma, 0f, x)
+        };
+        var m = lightness - chroma / 2;
+        return Color.FromArgb((int)Math.Round((r + m) * 255), (int)Math.Round((g + m) * 255), (int)Math.Round((b + m) * 255));
+    }
 
     public static Label Heading(string text, float size = 15) => new()
     {
@@ -99,8 +165,6 @@ internal static class SettingsAppearance
         }
     }
 
-    public static readonly Color Selection = ColorTranslator.FromHtml("#2D2A4A");
-    public static readonly Color SelectionInk = ColorTranslator.FromHtml("#D7D2FF");
 
     private static void StyleList(ListBox list)
     {
@@ -280,7 +344,7 @@ internal static class ThemedCheckBox
     }
 }
 
-// Tabs drawn as a segmented pill strip above a rounded card.
+// Plain text tabs over a hairline, with the selected tab underlined in the accent.
 internal sealed class ThemedTabControl : TabControl
 {
     private int hotIndex = -1;
@@ -288,7 +352,7 @@ internal sealed class ThemedTabControl : TabControl
     public ThemedTabControl()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        Padding = new Point(16, 7);
+        Padding = new Point(12, 8);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -305,88 +369,31 @@ internal sealed class ThemedTabControl : TabControl
     {
         var g = e.Graphics;
         g.Clear(SettingsAppearance.EffectiveBackColor(Parent));
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        var scale = SettingsAppearance.Scale(this);
-        var card = RectangleF.Inflate(DisplayRectangle, 3 * scale, 3 * scale);
-        using (var path = SettingsAppearance.Rounded(card, 10 * scale))
-        using (var fill = new SolidBrush(SettingsAppearance.Surface))
-        using (var pen = new Pen(SettingsAppearance.Border))
-        {
-            g.FillPath(fill, path);
-            g.DrawPath(pen, path);
-        }
         if (TabCount == 0) return;
-        var first = GetTabRect(0);
-        var last = GetTabRect(TabCount - 1);
-        var strip = RectangleF.FromLTRB(first.Left, first.Top, last.Right + 6 * scale, first.Bottom);
-        strip.Inflate(0, -1 * scale);
-        using (var path = SettingsAppearance.Rounded(strip, 9 * scale))
-        using (var brush = new SolidBrush(SettingsAppearance.Strip))
-            g.FillPath(brush, path);
+        var scale = SettingsAppearance.Scale(this);
+        var bottom = GetTabRect(0).Bottom;
+        using (var line = new Pen(SettingsAppearance.Border)) g.DrawLine(line, 0, bottom - 1, Width, bottom - 1);
         for (var i = 0; i < TabCount; i++)
         {
             var tab = GetTabRect(i);
-            var pill = new RectangleF(tab.X + 3 * scale, tab.Y + 3 * scale, tab.Width - 2 * scale, tab.Height - 6 * scale);
             var selected = i == SelectedIndex;
-            if (selected || i == hotIndex)
+            var text = Rectangle.FromLTRB(tab.Left, tab.Top, tab.Right, bottom - (int)(2 * scale));
+            if (selected)
             {
-                using var path = SettingsAppearance.Rounded(pill, 7 * scale);
-                using var brush = new SolidBrush(selected ? SettingsAppearance.ControlHover : SettingsAppearance.ControlFill);
-                g.FillPath(brush, path);
+                using var brush = new SolidBrush(SettingsAppearance.Accent);
+                var inset = (int)(8 * scale);
+                g.FillRectangle(brush, tab.Left + inset, bottom - 2 * scale, tab.Width - 2 * inset, 2 * scale);
             }
             if (selected && Focused && ShowFocusCues)
             {
-                using var path = SettingsAppearance.Rounded(RectangleF.Inflate(pill, -1.5f * scale, -1.5f * scale), 6 * scale);
-                using var pen = new Pen(SettingsAppearance.AccentText, 1.5f * scale);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using var path = SettingsAppearance.Rounded(RectangleF.Inflate(text, -3 * scale, -4 * scale), 4 * scale);
+                using var pen = new Pen(SettingsAppearance.ControlPressed, 1.5f * scale);
                 g.DrawPath(pen, path);
             }
-            using var font = selected ? new Font(Font, FontStyle.Bold) : null;
-            TextRenderer.DrawText(g, TabPages[i].Text, font ?? Font, Rectangle.Round(pill), selected ? Color.White : SettingsAppearance.Muted,
+            TextRenderer.DrawText(g, TabPages[i].Text, Font, text,
+                selected ? SettingsAppearance.Ink : i == hotIndex ? SettingsAppearance.AccentText : SettingsAppearance.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-        }
-    }
-}
-
-// A small illustration of two screens sharing a horizon, painted at the current DPI.
-internal sealed class LandscapeIllustration : Control
-{
-    public LandscapeIllustration()
-    {
-        DoubleBuffered = true;
-        TabStop = false;
-        AccessibleRole = AccessibleRole.Graphic;
-        AccessibleName = "Landscape across two screens";
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        var scale = Math.Min(Width / 260f, Height / 100f);
-        g.TranslateTransform((Width - 260 * scale) / 2, (Height - 100 * scale) / 2);
-        g.ScaleTransform(scale, scale);
-        using var sky = new LinearGradientBrush(new Rectangle(0, 0, 260, 100), ColorTranslator.FromHtml("#3B2F7A"), ColorTranslator.FromHtml("#8B7CF6"), 20f);
-        using var far = new SolidBrush(ColorTranslator.FromHtml("#5A4FB0"));
-        using var near = new SolidBrush(ColorTranslator.FromHtml("#1FA89B"));
-        using var sun = new SolidBrush(ColorTranslator.FromHtml("#F6C98A"));
-        using var bezel = new SolidBrush(SettingsAppearance.Surface);
-        using var frame = new Pen(SettingsAppearance.ControlBorder, 1);
-        foreach (var screen in new[] { new Rectangle(4, 13, 141, 79), new Rectangle(156, 0, 100, 79) })
-        {
-            using (var outline = SettingsAppearance.Rounded(screen, 6))
-            {
-                g.FillPath(bezel, outline);
-                g.DrawPath(frame, outline);
-            }
-            var state = g.Save();
-            var picture = Rectangle.Inflate(screen, -5, -5);
-            using (var clip = SettingsAppearance.Rounded(picture, 3)) g.SetClip(clip);
-            g.FillRectangle(sky, picture);
-            g.FillEllipse(sun, 178, 14, 23, 23);
-            g.FillPolygon(far, [new(0, 85), new(64, 28), new(112, 67), new(177, 38), new(260, 79), new(260, 100), new(0, 100)]);
-            g.FillPolygon(near, [new(0, 79), new(47, 61), new(103, 84), new(154, 58), new(213, 70), new(260, 53), new(260, 100), new(0, 100)]);
-            g.Restore(state);
         }
     }
 }
