@@ -1,0 +1,92 @@
+WallpaperChanger performance handoff — reviewed at cd59e6f, 6 December 2026
+
+Objective
+Reduce interference with other local applications during wallpaper rotation.
+Use 50% lower full-cycle system CPU per successful, visually equivalent swap
+as the target. Report GPU engine time and p95 foreground frame time separately.
+Exclude network waiting from swap latency. Include local CPU spent preparing
+images even when preparation finishes before the wallpaper changes.
+
+Measurement prerequisite
+The December harness (wallpaperchanger-perf-20261205/harness/Benchmark.cs under
+the user's temporary directory) calls RotateAsync directly, forces the next
+selection, and waits for PrepareAhead to finish. Its system/GPU swap window
+starts after preparation. The separate appCycleMs includes most preparation,
+but the first sample starts after its preparation. These windows answer
+different questions. The idle test also starts after scan warmup and ran for
+four minutes, shorter than the current ten-minute refresh interval.
+
+Baseline the current commit. Instrument the real timer and Change now entry
+points. Record prepare start/end, discard reason, apply start/return, and
+Explorer settling. Sample system, app, Explorer and DWM CPU plus GPU engines
+from before preparation through settling, with an equal-duration no-swap
+control. Report the commit window separately. Keep source pairs, display
+layout, accent policy, interval and foreground workload identical across A/B
+runs. Alternate build order. Include the original and previous round in each
+results table. For background CPU, include at least three ten-minute refresh
+cycles. Verify the source on each monitor and restore the original desktop.
+
+1. Avoid speculative renders that fullscreen protection guarantees will be discarded.
+   TrayApplication.cs: PrepareAhead selects all monitors. TakePreparedRotation
+   accepts that result only when every monitor rotates. With a game covering
+   one of two screens, the app can render the whole desktop in advance, throw
+   it away, then render another composite that preserves the covered screen.
+   First implementation: skip all-screen preparation when any screen is
+   covered. Keep the commit-time fullscreen check. Only add partial preparation
+   if measurements justify validating the current wallpaper on every kept
+   display. Also recheck visibility after async preparation and before a
+   scheduled apply so a lock or display-off event during rendering is honored.
+   Test one covered display, all covered, and a window moving between displays.
+   Count render attempts and Windows applies. With stable partial coverage,
+   expect one render per successful rotation. With full coverage, expect zero.
+
+2. Stop stale preparation promptly and suppress verified no-op swaps.
+   TrayApplication.Discard only schedules deletion after the render finishes.
+   Add owner cancellation to the prepared rotation, propagate it into
+   WallpaperStaging.ComposeAsync, and check between source reads, draws and
+   encoding. Preserve late-result cleanup for uninterruptible work and ensure
+   a staged file handed to Windows cannot be removed by cancellation.
+   Separately, a constrained pool may return the same valid assignment. When
+   every monitor already shows that assignment, skip encoding, SetSpanned and
+   accent work. Prove equality against the actual displayed wallpaper, source
+   revisions, fit, background and layout. A path match alone misses in-place
+   edits and wallpaper changes made outside the app. Fall back on uncertainty.
+   Test a one-choice collection, in-place image edit, external wallpaper change,
+   settings changes during preparation, and a timed-out network read.
+
+3. Remove scan and polling work from the moment the user requests a swap.
+   TrayApplication.RequestChange invalidates completed folder scans before
+   TickAsync rotates. On a large share that can start a full rescan alongside
+   the render. Rotate from the last usable snapshot and queue the requested
+   refresh after the swap. Refresh immediately and retry when the snapshot
+   cannot supply a valid selection. Preserve discovery of newly added images.
+   TickAsync also schedules another scan poll in five seconds even when every
+   folder is complete, and an overdue hidden or input-deferred change can keep
+   the one-second tick doing desktop work. Have FolderScanner expose its next
+   actual deadline. Use short polls only for active scans or a needed retry.
+   Wake on display/session changes, settings edits and manual requests.
+   Preserve game protection and rotation of uncovered monitors during input.
+   Test repeated manual clicks, an empty folder gaining images, a long lock,
+   sustained keyboard activity and the first eligible swap after unlocking.
+
+4. Prototype native per-monitor updates under a fixed accent.
+   RotateAsync chooses the spanned compositor for every multi-monitor layout.
+   Its main benefit is avoiding repeated Windows re-theming. With automatic
+   accent already off, compare direct per-monitor application against the
+   composite, especially when only one screen changes. Direct application
+   avoids the app's whole-desktop decode/draw/encode, but Windows may do more
+   work. Measure the full cycle before adopting it. Account for the transition
+   out of Span: preserve images and fit on protected displays, and measure the
+   transition separately from steady state. Keep the spanned path if total CPU,
+   foreground frame time or visual fidelity regresses.
+
+Priority and limits
+Start with the measurement fix and item 1 for the fullscreen-game workload.
+Items 1 and 2 can eliminate entire renders in specific cases. Their benefit
+depends on how often those cases occur. Item 4 is the main experiment for
+ordinary swaps where all images change. Earlier fixed-accent runs reported
+about 0.24–0.30 s of app CPU per two-monitor cycle. Reducing decoder cost alone
+cannot establish a 50% whole-system saving. Measure source reuse and realistic
+cache hits before building a persistent image cache. Treat a language rewrite
+or GPU renderer as a later experiment only if profiling identifies a remaining
+bottleneck large enough to pay for it.
