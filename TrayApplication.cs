@@ -369,8 +369,9 @@ internal sealed class TrayApplication : ApplicationContext
             // Leaving Span would stretch the old composite across a monitor that
             // a fullscreen app has kept. Wait for the next change instead.
             if (desktop.Position == WallpaperFit.Span && covered.Count > 0 && monitors.Count > 1) return RotationResult.Deferred;
-            // A spanned wallpaper would show only part of itself on each monitor.
-            if (desktop.Position == WallpaperFit.Span) desktop.Position = fitPreference.Stored ?? WallpaperFit.Fill;
+            // Show the whole of each image, letterboxed with the background colour.
+            // Span would show only part of it, and Fill crops tall or wide images.
+            if (desktop.Position != WallpaperFit.Fit) desktop.Position = WallpaperFit.Fit;
             var updateAccent = accentColour.BeforeChange(settings.AccentColour, DateTime.UtcNow);
             var changed = 0;
             // Monitors covered by fullscreen apps keep their wallpaper untouched.
