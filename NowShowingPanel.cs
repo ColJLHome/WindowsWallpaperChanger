@@ -2,11 +2,15 @@ using System.Drawing.Drawing2D;
 
 namespace WallpaperChanger;
 
-internal sealed record NowShowingItem(string Monitor, Size Resolution, string Path, string? LocalPreview = null);
+internal sealed record NowShowingItem(string Monitor, Size Resolution, string Path, string? LocalPreview = null, string? MonitorId = null)
+{
+    public string Id => MonitorId ?? Monitor;
+}
 
 // Each monitor's current wallpaper as a thumbnail at the monitor's real
 // proportions, with the picture's name, folder and monitor written underneath,
-// and a thin bar along the bottom counting down to the next change.
+// and a thin bar along the bottom counting down to the next change. Drag a
+// thumbnail sideways to put the monitors in the order they sit on the desk.
 internal sealed class NowShowingPanel : Control
 {
     private const int ThumbHeight = 76, MinColumn = 180, Gap = 28, BarHeight = 3;
@@ -15,6 +19,15 @@ internal sealed class NowShowingPanel : Control
     private readonly List<bool> failed = [];
     private readonly System.Windows.Forms.Timer clock = new() { Interval = 1000 };
     private readonly Font nameFont;
+    private readonly ToolTip hint = new();
+    private int dragIndex = -1;
+    private bool dragging;
+    private Point pressPoint;
+    private float grabOffset, pointerX;
+    private List<int> dragOrder = [];
+
+    // Raised with the monitor IDs in their new left-to-right order after a drop.
+    public event Action<IReadOnlyList<string>>? Rearranged;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public Func<(DateTime NextUtc, TimeSpan Interval)>? Schedule { get; set; }
@@ -42,15 +55,137 @@ internal sealed class NowShowingPanel : Control
 
     public void SetItems(IEnumerable<NowShowingItem> shown)
     {
+        EndDrag();
         foreach (var image in images) image?.Dispose();
         items.Clear(); images.Clear(); failed.Clear();
         foreach (var item in shown) { items.Add(item); images.Add(null); failed.Add(false); }
         AccessibleDescription = string.Join("; ", items.Select(item => $"{item.Monitor}: {System.IO.Path.GetFileName(item.Path)}"));
+        hint.SetToolTip(this, items.Count > 1 ? "Drag the thumbnails to match how your monitors are arranged" : null);
         Invalidate();
     }
 
-    public void SetImage(int index, Bitmap? image)
+    private readonly record struct Slot(int Index, RectangleF Thumb, RectangleF Column);
+
+    // Where each item sits when drawn in the given order. Every thumbnail uses
+    // the same factor so the monitors keep their relative sizes.
+    private List<Slot> Slots(IReadOnlyList<int> order)
     {
+        var scale = SettingsAppearance.Scale(this);
+        var tallest = Math.Max(1, items.Max(item => item.Resolution.Height));
+        var k = ThumbHeight * scale / tallest;
+        float Column(NowShowingItem item, float factor) => Math.Max(item.Resolution.Width * k * factor, MinColumn * scale * factor);
+        var total = items.Sum(item => Column(item, 1)) + Gap * scale * (items.Count - 1);
+        var fit = Math.Min(1f, Width / Math.Max(1f, total));
+        var slots = new List<Slot>(order.Count);
+        var x = 0f;
+        foreach (var index in order)
+        {
+            var item = items[index];
+            var column = Column(item, fit);
+            slots.Add(new Slot(index, new RectangleF(x, 0, item.Resolution.Width * k * fit, item.Resolution.Height * k * fit),
+                new RectangleF(x, 0, column, Height - (BarHeight + 4) * scale)));
+            x += column + Gap * scale * fit;
+        }
+        return slots;
+    }
+
+    private List<int> Identity() => Enumerable.Range(0, items.Count).ToList();
+
+    private int HitTest(Point point) =>
+        items.Count < 2 ? -1 : Slots(Identity()).FirstOrDefault(slot => slot.Column.Contains(point), new Slot(-1, default, default)).Index;
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) return;
+        dragIndex = HitTest(e.Location);
+        if (dragIndex < 0) return;
+        pressPoint = e.Location;
+        grabOffset = e.X - Slots(Identity()).First(slot => slot.Index == dragIndex).Thumb.X;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragIndex >= 0 && !e.Button.HasFlag(MouseButtons.Left)) { EndDrag(); Invalidate(); }
+        if (dragIndex < 0)
+        {
+            Cursor = HitTest(e.Location) >= 0 ? Cursors.Hand : Cursors.Default;
+            return;
+        }
+        if (!dragging)
+        {
+            var threshold = SystemInformation.DragSize;
+            if (Math.Abs(e.X - pressPoint.X) < threshold.Width && Math.Abs(e.Y - pressPoint.Y) < threshold.Height) return;
+            dragging = true;
+            hint.Active = false;
+            Cursor = Cursors.SizeWE;
+        }
+        pointerX = e.X;
+        dragOrder = DropOrder();
+        Invalidate();
+    }
+
+    // The order whose gap for the dragged thumbnail is nearest to where it is held.
+    private List<int> DropOrder()
+    {
+        var others = Identity().Where(index => index != dragIndex).ToList();
+        var width = Slots([dragIndex])[0].Thumb.Width;
+        var centre = pointerX - grabOffset + width / 2;
+        List<int>? best = null;
+        var bestDistance = float.MaxValue;
+        for (var position = 0; position <= others.Count; position++)
+        {
+            var candidate = new List<int>(others);
+            candidate.Insert(position, dragIndex);
+            var slot = Slots(candidate).First(s => s.Index == dragIndex).Thumb;
+            var distance = Math.Abs(slot.X + slot.Width / 2 - centre);
+            if (distance < bestDistance) { bestDistance = distance; best = candidate; }
+        }
+        return best!;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left || dragIndex < 0) return;
+        var order = dragging ? dragOrder : null;
+        EndDrag();
+        Cursor = HitTest(e.Location) >= 0 ? Cursors.Hand : Cursors.Default;
+        if (order != null && !order.SequenceEqual(Identity())) Reorder(order);
+        Invalidate();
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (!dragging) Cursor = Cursors.Default;
+    }
+
+    private void EndDrag()
+    {
+        dragIndex = -1;
+        dragging = false;
+        dragOrder = [];
+        hint.Active = true;
+    }
+
+    private void Reorder(IReadOnlyList<int> order)
+    {
+        var reorderedItems = order.Select(index => items[index]).ToList();
+        var reorderedImages = order.Select(index => images[index]).ToList();
+        var reorderedFailed = order.Select(index => failed[index]).ToList();
+        items.Clear(); items.AddRange(reorderedItems);
+        images.Clear(); images.AddRange(reorderedImages);
+        failed.Clear(); failed.AddRange(reorderedFailed);
+        AccessibleDescription = string.Join("; ", items.Select(item => $"{item.Monitor}: {System.IO.Path.GetFileName(item.Path)}"));
+        Rearranged?.Invoke(items.Select(item => item.Id).ToArray());
+    }
+
+    // Looked up by item, since the user may have rearranged them while loading.
+    public void SetImage(NowShowingItem item, Bitmap? image)
+    {
+        var index = items.FindIndex(shown => ReferenceEquals(shown, item));
         if (index < 0 || index >= items.Count) { image?.Dispose(); return; }
         images[index]?.Dispose();
         images[index] = image;
@@ -74,22 +209,24 @@ internal sealed class NowShowingPanel : Control
         }
         else
         {
-            // Size every thumbnail by the same factor so the monitors keep their relative sizes.
-            var tallest = Math.Max(1, items.Max(item => item.Resolution.Height));
-            var k = ThumbHeight * scale / tallest;
-            float Column(NowShowingItem item, float factor) => Math.Max(item.Resolution.Width * k * factor, MinColumn * scale * factor);
-            var total = items.Sum(item => Column(item, 1)) + Gap * scale * (items.Count - 1);
-            var fit = Math.Min(1f, Width / Math.Max(1f, total));
-            var x = 0f;
-            for (var i = 0; i < items.Count; i++)
+            Slot? floating = null;
+            foreach (var slot in Slots(dragging ? dragOrder : Identity()))
             {
-                var item = items[i];
-                var thumb = new RectangleF(x, 0, item.Resolution.Width * k * fit, item.Resolution.Height * k * fit);
-                DrawThumbnail(g, thumb, images[i], failed[i], scale);
-                var column = Column(item, fit);
-                var textX = (int)x;
+                if (dragging && slot.Index == dragIndex)
+                {
+                    // Leave a gap where the dragged monitor would land.
+                    using var gapPath = SettingsAppearance.Rounded(slot.Thumb, 4 * scale);
+                    using var gapPen = new Pen(SettingsAppearance.Accent, Math.Max(1, 1.5f * scale)) { DashStyle = DashStyle.Dash };
+                    g.DrawPath(gapPen, gapPath);
+                    floating = slot;
+                    continue;
+                }
+                var item = items[slot.Index];
+                var thumb = slot.Thumb;
+                DrawThumbnail(g, thumb, images[slot.Index], failed[slot.Index], scale);
+                var textX = (int)thumb.X;
                 var textY = (int)(thumb.Bottom + 8 * scale);
-                var width = (int)column;
+                var width = (int)slot.Column.Width;
                 var name = System.IO.Path.GetFileNameWithoutExtension(item.Path);
                 TextRenderer.DrawText(g, name, nameFont, new Rectangle(textX, textY, width, nameLine), SettingsAppearance.Ink,
                     TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -99,7 +236,16 @@ internal sealed class NowShowingPanel : Control
                 textY += line;
                 TextRenderer.DrawText(g, $"{item.Monitor}, {item.Resolution.Width:N0} × {item.Resolution.Height:N0}", Font,
                     new Rectangle(textX, textY, width, line), SettingsAppearance.Muted, TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                x += column + Gap * scale * fit;
+            }
+            if (floating is { } held)
+            {
+                // The dragged thumbnail follows the pointer, kept inside the panel.
+                var x = Math.Clamp(pointerX - grabOffset, 0, Math.Max(0, Width - held.Thumb.Width));
+                var thumb = held.Thumb with { X = x };
+                DrawThumbnail(g, thumb, images[held.Index], failed[held.Index], scale);
+                using var outline = SettingsAppearance.Rounded(thumb, 4 * scale);
+                using var pen = new Pen(SettingsAppearance.Accent, Math.Max(1, 2 * scale));
+                g.DrawPath(pen, outline);
             }
         }
         DrawCountdown(g, scale);
@@ -151,6 +297,7 @@ internal sealed class NowShowingPanel : Control
         if (disposing)
         {
             clock.Dispose();
+            hint.Dispose();
             nameFont.Dispose();
             foreach (var image in images) image?.Dispose();
             images.Clear();

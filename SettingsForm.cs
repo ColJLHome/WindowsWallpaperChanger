@@ -327,6 +327,13 @@ internal sealed class SettingsForm : Form
     }
 
     // Shows each monitor's current wallpaper and tints the window from the first one.
+    // Raised with monitor IDs in left-to-right order when the thumbnails are dragged.
+    public event Action<IReadOnlyList<string>>? MonitorsRearranged
+    {
+        add => nowShowing.Rearranged += value;
+        remove => nowShowing.Rearranged -= value;
+    }
+
     public async void ShowWallpapers(IReadOnlyList<NowShowingItem> shown)
     {
         if (IsDisposed || shown.SequenceEqual(nowShowing.Items)) return;
@@ -345,7 +352,7 @@ internal sealed class SettingsForm : Form
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or OutOfMemoryException or ExternalException) { }
             if (IsDisposed || version != wallpaperVersion) { image?.Dispose(); return; }
-            nowShowing.SetImage(i, image);
+            nowShowing.SetImage(item, image);
             if (tint is { } colour) ApplyTint(colour);
         }
         LoadingWallpapers = false;

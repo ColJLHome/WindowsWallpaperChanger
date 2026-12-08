@@ -9,6 +9,7 @@ internal sealed class TrayApplication : ApplicationContext
     private readonly WallpaperStaging staging = new(Path.Combine(Settings.DirectoryPath, "wallpaper-staging"));
     private readonly FitPreference fitPreference = new(Path.Combine(Settings.DirectoryPath, "wallpaper-fit"));
     private readonly AccentColour accentColour = new(Path.Combine(Settings.DirectoryPath, "accent-restore"));
+    private readonly MonitorArrangement arrangement = new(Path.Combine(Settings.DirectoryPath, "monitor-order"));
     private readonly ScreenVisibility screen = new();
     // Choose and render the next spanned wallpaper this long before it is due,
     // leaving time to copy images from slow network folders.
@@ -104,6 +105,7 @@ internal sealed class TrayApplication : ApplicationContext
                 Schedule = () => (nextChange, TimeSpan.FromSeconds(settings.IntervalSeconds))
             };
             window.VisibleChanged += (_, _) => UpdatePriority();
+            window.MonitorsRearranged += arrangement.Save;
             window.Resize += (_, _) => UpdatePriority();
         }
         BackgroundPriority.Update(settingsVisible: true);
@@ -120,11 +122,13 @@ internal sealed class TrayApplication : ApplicationContext
     private void RefreshNowShowing(DesktopWallpaper desktop, IReadOnlyList<WallpaperMonitor> monitors)
     {
         if (window is not { IsDisposed: false, Visible: true }) return;
-        window.ShowWallpapers(monitors.Select((monitor, index) =>
+        // Numbered in Windows' order, shown in the order the user arranged them.
+        var numbered = monitors.Select((monitor, index) => (monitor, number: index + 1)).ToDictionary(pair => pair.monitor, pair => pair.number);
+        window.ShowWallpapers(arrangement.Arrange(monitors).Select(monitor =>
         {
             var displayed = desktop.Get(monitor.Id);
-            return new NowShowingItem($"Monitor {index + 1}", new Size(monitor.Width, monitor.Height),
-                staging.OriginalPath(displayed, monitor.Id), staging.IsComposite(displayed) ? null : displayed);
+            return new NowShowingItem($"Monitor {numbered[monitor]}", new Size(monitor.Width, monitor.Height),
+                staging.OriginalPath(displayed, monitor.Id), staging.IsComposite(displayed) ? null : displayed, monitor.Id);
         }).Where(item => !string.IsNullOrWhiteSpace(item.Path)).ToArray());
     }
 

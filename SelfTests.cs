@@ -614,6 +614,32 @@ internal static class SelfTests
             while (form.LoadingWallpapers && DateTime.UtcNow < loadDeadline) { Application.DoEvents(); Thread.Sleep(10); }
             Check(!form.LoadingWallpapers, "Current wallpaper thumbnails finish loading, including a missing file");
             Check(InteractiveControlsFit(form), "Settings buttons and inputs fit within their containers");
+            {
+                var panel = Descendants(form).OfType<NowShowingPanel>().Single();
+                var arrangementPath = Path.Combine(temporary, "monitor-order");
+                var arrangement = new MonitorArrangement(arrangementPath);
+                IReadOnlyList<string>? rearranged = null;
+                form.MonitorsRearranged += ids => { rearranged = ids; arrangement.Save(ids); };
+                void Mouse(string name, MouseButtons button, int x, int y) =>
+                    typeof(Control).GetMethod(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .Invoke(panel, [new MouseEventArgs(button, 1, x, y, 0)]);
+                var first = panel.Items[0].Id;
+                Mouse("OnMouseDown", MouseButtons.Left, 5, 5);
+                Mouse("OnMouseMove", MouseButtons.Left, 60, 5);
+                Mouse("OnMouseMove", MouseButtons.Left, panel.Width - 5, 5);
+                Mouse("OnMouseUp", MouseButtons.Left, panel.Width - 5, 5);
+                Check(rearranged != null && rearranged[^1] == first && panel.Items[^1].Id == first,
+                    "Dragging a monitor thumbnail to the right moves it after the other monitors");
+                var arrangedMonitors = new[] { new WallpaperMonitor("Monitor 1", 2560, 1440), new WallpaperMonitor("Monitor 2", 1920, 1200) { Bounds = new Rectangle(2560, 0, 1920, 1200) } };
+                Check(new MonitorArrangement(arrangementPath).Arrange(arrangedMonitors).Select(monitor => monitor.Id).SequenceEqual(["Monitor 2", "Monitor 1"]),
+                    "Arranged monitor order is remembered across restarts");
+                Check(new MonitorArrangement(Path.Combine(temporary, "no-order")).Arrange(arrangedMonitors.Reverse().ToArray()).Select(monitor => monitor.Id).SequenceEqual(["Monitor 1", "Monitor 2"]),
+                    "Monitors never arranged follow Windows' left-to-right layout");
+                rearranged = null;
+                Mouse("OnMouseDown", MouseButtons.Left, 5, 5);
+                Mouse("OnMouseUp", MouseButtons.Left, 6, 5);
+                Check(rearranged == null, "Clicking a thumbnail without dragging leaves the order alone");
+            }
             using var preview = new Bitmap(form.Width, form.Height);
             form.DrawToBitmap(preview, new Rectangle(0, 0, form.Width, form.Height));
             preview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-settings.png"));
