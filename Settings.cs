@@ -31,7 +31,7 @@ internal sealed class Settings
     public IReadOnlyList<string> EnabledFolders => Folders.Where(folder => !DisabledFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)).ToList();
     public int IntervalSeconds { get; set; } = 300;
     public bool IncludeSubfolders { get; set; } = true;
-    public const int MaximumSizePercent = 1000;
+    public const int MaximumSizePercent = 100;
     public int MinimumWidthPercent { get; set; }
     public int MinimumHeightPercent { get; set; }
     public const int MaximumArchiveDays = 3650;

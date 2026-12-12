@@ -74,9 +74,19 @@ internal sealed class DesktopWallpaper : IDisposable
 
 internal static class WallpaperSelection
 {
-    public static bool MeetsMinimum(Size image, WallpaperMonitor monitor, int widthPercent, int heightPercent) =>
-        (long)image.Width * 100 >= (long)monitor.Width * widthPercent
-        && (long)image.Height * 100 >= (long)monitor.Height * heightPercent;
+    // Percentages compare the image after it is scaled to fit the monitor (Fit keeps
+    // the aspect ratio and fills one dimension), so they measure screen coverage
+    // rather than source resolution.
+    public static bool MeetsMinimum(Size image, WallpaperMonitor monitor, int widthPercent, int heightPercent)
+    {
+        if (widthPercent <= 0 && heightPercent <= 0) return true;
+        if (image.Width <= 0 || image.Height <= 0 || monitor.Width <= 0 || monitor.Height <= 0) return false;
+        long imageWidth = image.Width, imageHeight = image.Height, screenWidth = monitor.Width, screenHeight = monitor.Height;
+        // Compare aspect ratios without division: wider than the screen fills its width.
+        return imageWidth * screenHeight >= imageHeight * screenWidth
+            ? widthPercent <= 100 && imageHeight * screenWidth * 100 >= screenHeight * imageWidth * heightPercent
+            : heightPercent <= 100 && imageWidth * screenHeight * 100 >= screenWidth * imageHeight * widthPercent;
+    }
 
     // Match images to monitors, reassigning earlier choices when a larger screen
     // needs an image that a smaller screen could replace with another candidate.

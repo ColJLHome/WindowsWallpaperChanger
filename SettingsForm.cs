@@ -135,20 +135,20 @@ internal sealed class SettingsForm : Form
         folderList.SelectedIndexChanged += (_, _) => UpdateCollectionState();
         UpdateCollectionState();
 
-        SettingsAppearance.AddRow(imageSize, SettingsAppearance.Copy("Relative to monitor resolution."));
+        SettingsAppearance.AddRow(imageSize, SettingsAppearance.Copy("Screen covered once scaled to fit."));
         var dimensions = new TableLayoutPanel { Anchor = AnchorStyles.Left, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, Margin = new Padding(0, 0, 0, 12) };
         dimensions.Controls.Add(new Label { Text = "Width (%)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) }, 0, 0);
         dimensions.Controls.Add(new Label { Text = "Height (%)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) }, 1, 0);
         minimumWidth.Value = Math.Clamp(settings.MinimumWidthPercent, 0, Settings.MaximumSizePercent);
         minimumHeight.Value = Math.Clamp(settings.MinimumHeightPercent, 0, Settings.MaximumSizePercent);
-        minimumWidth.AccessibleName = "Minimum image width as percent of monitor";
-        minimumHeight.AccessibleName = "Minimum image height as percent of monitor";
+        minimumWidth.AccessibleName = "Minimum fitted image width as percent of monitor";
+        minimumHeight.AccessibleName = "Minimum fitted image height as percent of monitor";
         minimumWidth.Margin = new Padding(0, 0, 20, 0);
         minimumHeight.Margin = Padding.Empty;
         dimensions.Controls.Add(minimumWidth, 0, 1);
         dimensions.Controls.Add(minimumHeight, 1, 1);
         SettingsAppearance.AddRow(imageSize, dimensions);
-        var sizeHint = SettingsAppearance.Copy("Use 100% for full resolution or 0 for no minimum.");
+        var sizeHint = SettingsAppearance.Copy("Use 100% to fill that dimension or 0 for no minimum.");
         sizeHint.MaximumSize = new Size(460, 0);
         SettingsAppearance.AddRow(imageSize, sizeHint);
         sizeExample.ForeColor = SettingsAppearance.AccentText;
@@ -386,11 +386,17 @@ internal sealed class SettingsForm : Form
 
     private void UpdateSizeExample()
     {
-        var width = (int)Math.Ceiling(3840 * minimumWidth.Value / 100);
-        var height = (int)Math.Ceiling(2160 * minimumHeight.Value / 100);
-        sizeExample.Text = $"On a 4K screen: {width:N0} × {height:N0} px minimum";
-        if (minimumWidth.Value == 0 || minimumHeight.Value == 0)
-            sizeExample.Text = "Set both percentages to compare with a 4K screen.";
+        // On a 16:9 screen a fitted image covers width% = ratio / (16/9) when narrower
+        // and height% = (16/9) / ratio when wider, so the limits bound its aspect ratio.
+        const decimal screen = 16m / 9m;
+        if (minimumWidth.Value == 0 && minimumHeight.Value == 0)
+        {
+            sizeExample.Text = "No minimum: every image shape is used.";
+            return;
+        }
+        var narrowest = minimumWidth.Value == 0 ? "any" : $"{screen * minimumWidth.Value / 100:0.##}:1";
+        var widest = minimumHeight.Value == 0 ? "any" : $"{screen * 100 / minimumHeight.Value:0.##}:1";
+        sizeExample.Text = $"On a 16:9 screen: shapes from {narrowest} to {widest}";
     }
 
     [DllImport("user32.dll")]
