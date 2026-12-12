@@ -102,7 +102,8 @@ internal sealed class TrayApplication : ApplicationContext
         {
             window = new SettingsForm(settings, ApplySettings, RequestChange, normalIcon)
             {
-                Schedule = () => (nextChange, TimeSpan.FromSeconds(settings.IntervalSeconds))
+                Schedule = () => (nextChange, TimeSpan.FromSeconds(settings.IntervalSeconds)),
+                FolderEnabledChanged = SetFolderEnabled
             };
             window.VisibleChanged += (_, _) => UpdatePriority();
             window.MonitorsRearranged += arrangement.Save;
@@ -194,6 +195,29 @@ internal sealed class TrayApplication : ApplicationContext
         nextArchiveCleanup = DateTime.MinValue;
         nextChange = DateTime.UtcNow.AddSeconds(settings.IntervalSeconds);
         forceChange = true;
+        _ = TickAsync();
+    }
+
+    // Applies one folder tickbox at once, leaving any other unsaved edits in the window alone.
+    // Folders added in the window but not yet saved wait for Save settings.
+    private void SetFolderEnabled(string path, bool enabled)
+    {
+        if (!settings.Folders.Contains(path, StringComparer.OrdinalIgnoreCase)) return;
+        if (settings.DisabledFolders.Contains(path, StringComparer.OrdinalIgnoreCase) != enabled) return;
+        var updated = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(settings))!;
+        updated.DisabledFolders.RemoveAll(folder => string.Equals(folder, path, StringComparison.OrdinalIgnoreCase));
+        if (!enabled) updated.DisabledFolders.Add(path);
+        try { updated.Save(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(window, ex.Message, "Could not save folder change", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+        settings = updated;
+        var inUse = updated.EnabledFolders.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        folders = folders.Where(folder => inUse.Contains(folder.Path)).ToArray();
+        settingsVersion++; // Drops any rotation prepared from the old folder set.
+        nextScan = DateTime.MinValue;
         _ = TickAsync();
     }
 

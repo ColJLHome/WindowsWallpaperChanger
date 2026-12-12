@@ -267,21 +267,21 @@ internal static class SelfTests
                 bitmap.Save(Path.Combine(sizes, relativePath), System.Drawing.Imaging.ImageFormat.Png);
             }
             ImageFixture("exact.png", 100, 80);
-            ImageFixture("narrow.png", 39, 80);
-            ImageFixture("short.png", 200, 79);
+            ImageFixture("narrow.png", 99, 100);
+            ImageFixture("short.png", 120, 79);
             ImageFixture(Path.Combine("nested", "large.png"), 120, 100);
             File.WriteAllText(Path.Combine(sizes, "broken.jpg"), "invalid image");
             var smallMonitor = new WallpaperMonitor("small", 200, 160);
             WallpaperMonitor[] filterMonitors = [smallMonitor];
             var filtered = FolderScanner.Scan(sizes, true, filterMonitors, 50, 50);
-            Check(filtered.Images.Select(Path.GetFileName).Order().SequenceEqual(new[] { "exact.png", "large.png" }), "Include images covering enough of the screen after fitting; reject either smaller fitted dimension");
+            Check(filtered.Images.Select(Path.GetFileName).Order().SequenceEqual(new[] { "exact.png", "large.png" }), "Include exact threshold and larger images; reject either smaller dimension");
             Check(filtered.Available && filtered.Detail.Contains("2 below minimum size") && filtered.Detail.Contains("1 unreadable"), "Report size exclusions and corrupt images without marking folder unavailable");
             Check(filtered.Diagnostics.Contains("broken.jpg") && filtered.Diagnostics.Contains("Read image dimensions"), "Unreadable image diagnostics identify the affected file");
             Check(FolderScanner.Scan(sizes, false, filterMonitors, 50, 50).Images.Length == 1, "Apply size filter without scanning subfolders");
             Check(FolderScanner.Scan(sizes, true, filterMonitors, 50, 0).Images.Length == 3, "Allow width-only threshold");
             Check(FolderScanner.Scan(sizes, true, filterMonitors, 0, 50).Images.Length == 3, "Allow height-only threshold");
             Check(FolderScanner.Scan(sizes, true).Images.Length == 5, "Zero thresholds disable dimension filtering");
-            Check(FolderScanner.Scan(sizes, true, [new WallpaperMonitor("ultrawide", 300, 100)], 100, 100).Images.Length == 0, "Handle no images meeting thresholds");
+            Check(FolderScanner.Scan(sizes, true, filterMonitors, 100, 100).Images.Length == 0, "Handle no images meeting thresholds");
             Check(Directory.GetFiles(sizes, "*", SearchOption.AllDirectories).Length == 5, "Filtering preserves every original file");
             using (File.Open(Path.Combine(sizes, "exact.png"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 Check(true, "Dimension checks release image file handles");
@@ -405,30 +405,33 @@ internal static class SelfTests
                 "A completed refresh can replace the last count with a confirmed zero");
 
             var uhd = new WallpaperMonitor("4k", 3840, 2160);
-            Check(WallpaperSelection.MeetsMinimum(new Size(1280, 720), uhd, 100, 100), "A small image with the screen's shape fills it after fitting");
-            Check(WallpaperSelection.MeetsMinimum(new Size(1920, 540), uhd, 100, 50), "Accept a wide image whose fitted height is exactly the threshold");
-            Check(!WallpaperSelection.MeetsMinimum(new Size(1920, 539), uhd, 100, 50), "Reject a wide image whose fitted height falls below the threshold");
-            Check(WallpaperSelection.MeetsMinimum(new Size(1000, 1000), uhd, 56, 100) && !WallpaperSelection.MeetsMinimum(new Size(1000, 1000), uhd, 57, 100),
-                "A square image fitted to 16:9 covers 56.25 percent of the width");
-            Check(WallpaperSelection.MeetsMinimum(new Size(3000, 2000), uhd, 84, 100) && !WallpaperSelection.MeetsMinimum(new Size(3000, 2000), uhd, 85, 100),
-                "A 3:2 photo fitted to 16:9 fills the height and covers 84 percent of the width");
+            Check(WallpaperSelection.MeetsMinimum(new Size(1920, 1080), uhd, 50, 50), "50 percent of 4K accepts 1920 x 1080");
+            Check(!WallpaperSelection.MeetsMinimum(new Size(1919, 1080), uhd, 50, 50), "Reject width one pixel below percentage threshold");
+            Check(!WallpaperSelection.MeetsMinimum(new Size(1920, 1079), uhd, 50, 50), "Reject height one pixel below percentage threshold");
+            Check(!WallpaperSelection.MeetsMinimum(new Size(50, 50), new WallpaperMonitor("odd", 101, 101), 50, 50), "Round fractional pixel requirements up");
+            Check(!WallpaperSelection.MeetsMinimum(new Size(1280, 720), uhd, 100, 100), "Smaller images are not enlarged to fit before checking");
+            Check(WallpaperSelection.MeetsMinimum(new Size(7680, 4320), uhd, 100, 100), "A larger image with the screen's shape fills it after shrinking");
+            Check(WallpaperSelection.MeetsMinimum(new Size(6000, 4000), uhd, 84, 100) && !WallpaperSelection.MeetsMinimum(new Size(6000, 4000), uhd, 85, 100),
+                "A larger 3:2 photo shrunk to fit 16:9 covers 84 percent of the width");
+            Check(WallpaperSelection.MeetsMinimum(new Size(7680, 1080), uhd, 100, 25) && !WallpaperSelection.MeetsMinimum(new Size(7680, 1080), uhd, 100, 26),
+                "A panorama wider than the screen is measured after shrinking, not at its original height");
             Check(!WallpaperSelection.MeetsMinimum(new Size(0, 0), uhd, 10, 10) && WallpaperSelection.MeetsMinimum(new Size(0, 0), uhd, 0, 0),
                 "Reject empty dimensions only when a threshold is set");
             var largeMonitor = new WallpaperMonitor("large", 240, 200);
-            var mixed = FolderScanner.Scan(sizes, true, [smallMonitor, largeMonitor], 100, 100);
+            var mixed = FolderScanner.Scan(sizes, true, [smallMonitor, largeMonitor], 50, 50);
             Check(mixed.Images.Length == 2, "Retain images qualifying for at least one monitor");
-            var assignment = WallpaperSelection.ChooseForMonitors(mixed.Images, mixed.ImageSizes, [smallMonitor, largeMonitor], 100, 100, new Dictionary<string, string>());
-            Check(assignment.Count == 2 && Path.GetFileName(assignment[0]) == "exact.png" && Path.GetFileName(assignment[1]) == "large.png", "Assign each monitor the image whose shape fills it");
-            Check(WallpaperSelection.ChooseForMonitors(filtered.Images, filtered.ImageSizes, [largeMonitor, largeMonitor with { Id = "another" }], 100, 100, new Dictionary<string, string>()).Count == 0, "Keep existing wallpapers if no unique qualifying assignment exists");
+            var assignment = WallpaperSelection.ChooseForMonitors(mixed.Images, mixed.ImageSizes, [smallMonitor, largeMonitor], 50, 50, new Dictionary<string, string>());
+            Check(assignment.Count == 2 && Path.GetFileName(assignment[0]) == "exact.png" && Path.GetFileName(assignment[1]) == "large.png", "Assign smaller image to small monitor and reserve larger image for large monitor");
+            Check(WallpaperSelection.ChooseForMonitors(filtered.Images, filtered.ImageSizes, [largeMonitor, largeMonitor with { Id = "another" }], 50, 50, new Dictionary<string, string>()).Count == 0, "Keep existing wallpapers if no unique qualifying assignment exists");
             Check(WallpaperSelection.ChooseForMonitors(["one", "two"], new Dictionary<string, Size>(), [smallMonitor, largeMonitor], 0, 0, new Dictionary<string, string>()).Distinct().Count() == 2, "Disabled percentages retain unique selection without dimensions");
 
             var pool = new WallpaperPool([mixed, mixed with { Images = mixed.Images.Select(path => path.ToUpperInvariant()).ToArray() }]);
             var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var old = new Dictionary<string, string> { [largeMonitor.Id] = assignment[1] };
-            Check(pool.CountAvailable(excluded) == 2 && pool.Choose([smallMonitor, largeMonitor], 100, 100, old, excluded).SequenceEqual(assignment),
+            Check(pool.CountAvailable(excluded) == 2 && pool.Choose([smallMonitor, largeMonitor], 50, 50, old, excluded).SequenceEqual(assignment),
                 "Indexed selection deduplicates paths and falls back to an exact assignment when a repeat is required");
             excluded.Add(assignment[1].ToUpperInvariant());
-            Check(pool.CountAvailable(excluded) == 1 && pool.Choose([smallMonitor, largeMonitor], 100, 100, old, excluded).Count == 0,
+            Check(pool.CountAvailable(excluded) == 1 && pool.Choose([smallMonitor, largeMonitor], 50, 50, old, excluded).Count == 0,
                 "Indexed selection excludes reserved and deleted paths regardless of casing");
 
             var monitors = new[] { new WallpaperMonitor("one", 1920, 1080), new WallpaperMonitor("two", 3840, 2160), new WallpaperMonitor("three", 1080, 1920) };
@@ -509,8 +512,12 @@ internal static class SelfTests
             var saveButton = (Button)form.Controls.Find("SaveSettings", true).Single();
             var folderRows = form.Controls.Find("FolderList", true).OfType<ListView>().Single();
             Check(folderRows.CheckBoxes && folderRows.Items.Cast<ListViewItem>().All(item => item.Checked), "Folders are ticked (in use) by default");
+            (string Path, bool Enabled)? toggled = null;
+            form.FolderEnabledChanged = (path, enabled) => toggled = (path, enabled);
             folderRows.Items[1].Checked = false;
+            form.FolderEnabledChanged = null;
             Check(folderRows.Items[1].SubItems[1].Text.StartsWith("Off"), "Unticking a folder marks it as not used");
+            Check(toggled == (@"\\server\photos", false), "Unticking a folder applies it without waiting for Save settings");
             minimizeToTray.Checked = true;
             MinimizeWindow(form);
             Check(form.Visible && form.WindowState == FormWindowState.Minimized, "Unsaved minimize changes leave taskbar behavior in effect");
