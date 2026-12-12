@@ -74,14 +74,16 @@ internal sealed class DesktopWallpaper : IDisposable
 
 internal static class WallpaperSelection
 {
-    // Percentages compare the image after it is scaled to fit the monitor (Fit keeps
-    // the aspect ratio and fills one dimension), so they measure screen coverage
-    // rather than source resolution.
+    // Percentages compare the image as Fit shows it, without enlarging: an image
+    // that already fits on the monitor is measured at its own size, and a larger
+    // one is measured after it is scaled down to fit.
     public static bool MeetsMinimum(Size image, WallpaperMonitor monitor, int widthPercent, int heightPercent)
     {
         if (widthPercent <= 0 && heightPercent <= 0) return true;
         if (image.Width <= 0 || image.Height <= 0 || monitor.Width <= 0 || monitor.Height <= 0) return false;
         long imageWidth = image.Width, imageHeight = image.Height, screenWidth = monitor.Width, screenHeight = monitor.Height;
+        if (imageWidth <= screenWidth && imageHeight <= screenHeight)
+            return imageWidth * 100 >= screenWidth * widthPercent && imageHeight * 100 >= screenHeight * heightPercent;
         // Compare aspect ratios without division: wider than the screen fills its width.
         return imageWidth * screenHeight >= imageHeight * screenWidth
             ? widthPercent <= 100 && imageHeight * screenWidth * 100 >= screenHeight * imageWidth * heightPercent
