@@ -14,7 +14,7 @@ internal sealed class SettingsForm : Form
         public override string ToString() => Label;
     }
 
-    private readonly ListView folderList = new() { View = View.Details, FullRowSelect = true, MultiSelect = true, Dock = DockStyle.Fill, HideSelection = false, ShowItemToolTips = true };
+    private readonly ListView folderList = new() { View = View.Details, FullRowSelect = true, MultiSelect = true, CheckBoxes = true, Name = "FolderList", Dock = DockStyle.Fill, HideSelection = false, ShowItemToolTips = true };
     private readonly NumericUpDown interval = new() { Minimum = 10, Maximum = 604800, Width = 120, ThousandsSeparator = true };
     private readonly NumericUpDown minimumWidth = new() { Name = "MinimumWidthPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
     private readonly NumericUpDown minimumHeight = new() { Name = "MinimumHeightPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
@@ -34,6 +34,8 @@ internal sealed class SettingsForm : Form
     private readonly Label sizeExample = SettingsAppearance.Copy("");
     private readonly NowShowingPanel nowShowing = new();
     private int wallpaperVersion;
+    private const string FolderOffText = "Off — not used for wallpapers";
+    private bool suppressDoubleClickCheck;
     private readonly Button removeFolders;
     private readonly Button folderDetails;
     private readonly LoginStartup loginStartup;
@@ -78,7 +80,21 @@ internal sealed class SettingsForm : Form
         folderList.ForeColor = SettingsAppearance.Ink;
         folderList.BorderStyle = BorderStyle.None;
         folderList.Margin = Padding.Empty;
-        foreach (var folder in settings.Folders) folderList.Items.Add(new ListViewItem([folder, "Checking…"]));
+        foreach (var folder in settings.Folders)
+        {
+            var enabled = !settings.DisabledFolders.Contains(folder, StringComparer.OrdinalIgnoreCase);
+            folderList.Items.Add(new ListViewItem([folder, enabled ? "Checking…" : FolderOffText]) { Checked = enabled, ToolTipText = folder });
+        }
+        // A double-click on the row opens details; only a click on the tickbox itself should toggle it.
+        folderList.MouseDown += (_, e) => suppressDoubleClickCheck = e.Clicks > 1 && folderList.HitTest(e.Location).Location != ListViewHitTestLocations.StateImage;
+        folderList.MouseUp += (_, _) => suppressDoubleClickCheck = false;
+        folderList.ItemCheck += (_, e) => { if (suppressDoubleClickCheck) e.NewValue = e.CurrentValue; };
+        folderList.ItemChecked += (_, e) =>
+        {
+            ShowFolderState(e.Item);
+            UpdateCollectionState();
+            folderList.Invalidate();
+        };
         var listSurface = new Panel { Dock = DockStyle.Fill, BackColor = SettingsAppearance.Sunken, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12), MinimumSize = new Size(0, 150) };
         listSurface.Paint += (_, e) => { using var pen = new Pen(SettingsAppearance.Border); e.Graphics.DrawRectangle(pen, 0, 0, listSurface.Width - 1, listSurface.Height - 1); };
         listSurface.Controls.Add(folderList);
@@ -91,8 +107,9 @@ internal sealed class SettingsForm : Form
             folderList.Columns[1].Width = -2;
         };
         var folderButtons = SettingsAppearance.Flow();
-        folderButtons.Controls.Add(Button("Browse…", Browse));
-        folderButtons.Controls.Add(Button("Add network / path…", AddPath));
+        var addFolder = Button("Add folder…", AddPath);
+        addFolder.Name = "AddFolderLocation";
+        folderButtons.Controls.Add(addFolder);
         removeFolders = Button("Remove", () =>
         {
             foreach (ListViewItem item in folderList.SelectedItems) folderList.Items.Remove(item);
@@ -409,54 +426,13 @@ internal sealed class SettingsForm : Form
 
     private static Button Button(string text, Action click, bool primary = false) => SettingsAppearance.Button(text, click, primary);
 
-    private void Browse()
-    {
-        using var dialog = new FolderBrowserDialog { Description = "Choose a wallpaper folder", UseDescriptionForTitle = true };
-        if (dialog.ShowDialog(this) == DialogResult.OK) AddFolder(dialog.SelectedPath);
-    }
-
     private void AddPath()
     {
-        using var dialog = CreatePathDialog(Font);
-        if (dialog.ShowDialog(this) == DialogResult.OK)
-            AddFolder(((TextBox)dialog.Controls.Find("FolderPath", true).Single()).Text);
+        using var dialog = CreatePathDialog(Font, folderList.Items.Cast<ListViewItem>().Select(item => item.Text));
+        if (dialog.ShowDialog(this) == DialogResult.OK) AddFolder(FolderPickerDialog.SelectedPath(dialog));
     }
 
-    internal static Form CreatePathDialog(Font font)
-    {
-        var dialog = new Form
-        {
-            Text = "Add folder location", ClientSize = new Size(610, 240),
-            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MinimizeBox = false, MaximizeBox = false, Font = font,
-            BackColor = SettingsAppearance.Canvas, ForeColor = SettingsAppearance.Ink,
-            AutoScaleMode = AutoScaleMode.Dpi
-        };
-        var content = SettingsAppearance.Stack();
-        content.AutoSize = false;
-        content.Padding = new Padding(24);
-        dialog.Controls.Add(content);
-        SettingsAppearance.AddRow(content, SettingsAppearance.Heading("Add a folder location", 18));
-        var hint = SettingsAppearance.Copy(@"Enter a local path or a network share, e.g. \\server\photos");
-        hint.MaximumSize = Size.Empty;
-        SettingsAppearance.AddRow(content, hint);
-        var input = new TextBox { Name = "FolderPath", Dock = DockStyle.Top, Margin = new Padding(0, 0, 0, 18), AccessibleName = "Local folder or network path" };
-        SettingsAppearance.AddRow(content, input);
-        var actions = SettingsAppearance.Flow();
-        actions.FlowDirection = FlowDirection.RightToLeft;
-        var add = Button("Add folder", () => { }, true);
-        add.DialogResult = DialogResult.OK;
-        var cancel = Button("Cancel", () => { });
-        cancel.DialogResult = DialogResult.Cancel;
-        actions.Controls.Add(add);
-        actions.Controls.Add(cancel);
-        SettingsAppearance.AddRow(content, actions);
-        dialog.AcceptButton = add;
-        dialog.CancelButton = cancel;
-        dialog.Shown += (_, _) => input.Focus();
-        SettingsAppearance.Apply(dialog);
-        return dialog;
-    }
+    internal static Form CreatePathDialog(Font font, IEnumerable<string>? existingFolders = null) => FolderPickerDialog.Create(font, existingFolders ?? []);
 
     private void AddFolder(string path)
     {
@@ -466,7 +442,7 @@ internal sealed class SettingsForm : Form
             if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Enter a full local path or UNC network path.");
             path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
             if (folderList.Items.Cast<ListViewItem>().Any(item => string.Equals(item.Text, path, StringComparison.OrdinalIgnoreCase))) return;
-            folderList.Items.Add(new ListViewItem([path, "Save to check availability"]));
+            folderList.Items.Add(new ListViewItem([path, "Save to check availability"]) { Checked = true, ToolTipText = path });
             UpdateCollectionState();
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
@@ -480,6 +456,7 @@ internal sealed class SettingsForm : Form
             save(new Settings
             {
                 Folders = folderList.Items.Cast<ListViewItem>().Select(item => item.Text).ToList(),
+                DisabledFolders = folderList.Items.Cast<ListViewItem>().Where(item => !item.Checked).Select(item => item.Text).ToList(),
                 IntervalSeconds = (int)interval.Value,
                 IncludeSubfolders = recursive.Checked,
                 MinimumWidthPercent = (int)minimumWidth.Value,
@@ -503,13 +480,33 @@ internal sealed class SettingsForm : Form
         foreach (ListViewItem item in folderList.Items)
         {
             var result = folders.FirstOrDefault(f => string.Equals(f.Path, item.Text, StringComparison.OrdinalIgnoreCase));
-            if (result == null) continue;
-            item.Tag = result;
+            if (result != null) item.Tag = result;
+            ShowFolderState(item);
+        }
+        UpdateCollectionState();
+    }
+
+    // Unticked folders keep their last scan result so ticking them again restores it.
+    private void ShowFolderState(ListViewItem item)
+    {
+        if (!item.Checked)
+        {
+            item.SubItems[1].Text = FolderOffText;
+            item.ForeColor = SettingsAppearance.Muted;
+            item.ToolTipText = item.Text + Environment.NewLine + "Unticked, so its images are not used. Tick it and save to use them again.";
+        }
+        else if (item.Tag is FolderResult result)
+        {
             item.SubItems[1].Text = result.IsScanning ? result.Detail : result.Available ? result.Detail : "Unavailable — " + result.Detail;
             item.ForeColor = result.HasWarnings || (!result.Available && !result.IsScanning) ? SettingsAppearance.Warn
                 : result.IsScanning ? SettingsAppearance.Muted : SettingsAppearance.Good;
             item.ToolTipText = item.Text + Environment.NewLine + result.Detail;
         }
-        UpdateCollectionState();
+        else if (item.SubItems[1].Text == FolderOffText)
+        {
+            item.SubItems[1].Text = "Save to start using this folder";
+            item.ForeColor = folderList.ForeColor;
+            item.ToolTipText = item.Text;
+        }
     }
 }

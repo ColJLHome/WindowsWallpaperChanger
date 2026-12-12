@@ -265,6 +265,7 @@ internal sealed class TrayApplication : ApplicationContext
             tray.Icon = needsAttention ? warningIcon : normalIcon;
             tray.Text = needsAttention ? "WallpaperChanger — folder needs attention" : "WallpaperChanger";
             if (settings.Folders.Count == 0) Status = "Add a folder to start your wallpaper collection.";
+            else if (settings.EnabledFolders.Count == 0) Status = "Tick at least one folder under File locations to use its images.";
             else if (!manualChange && (forceChange || DateTime.UtcNow >= nextChange) && screen.HiddenReason() is { } hidden)
                 Status = $"Wallpaper changes paused while {hidden}. The next change waits until the desktop is visible.";
             else if (manualChange || forceChange || DateTime.UtcNow >= nextChange)

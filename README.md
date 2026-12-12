@@ -13,7 +13,7 @@ dotnet build -c Release
 dotnet run -c Release
 ```
 
-The first launch opens settings on **File locations**. Add folders with **Browse…**, or enter a local path or UNC share such as `\\nas\photos` with **Add network / path…**. Choose whether to include subfolders there. Set the rotation interval on **Image size**, then click **Save settings** to save all tabs and start a fresh rotation. JPG, JPEG, PNG, and BMP images are supported.
+The first launch opens settings on **File locations**. Click **Add folder…** to pick a folder from a tree of your drives, Pictures, Desktop and network shares already in use, or type a local path or UNC share such as `\\nas\photos` into its address box and press Enter. Folders load in the background, so a slow share never freezes the window. Choose whether to include subfolders there. Each folder has a tickbox: untick it and save to stop using its images without removing it from the list, and tick it again to bring them back. Set the rotation interval on **Image size**, then click **Save settings** to save all tabs and start a fresh rotation. JPG, JPEG, PNG, and BMP images are supported.
 
 Single-click the painting-in-a-frame tray icon to change wallpapers, or double-click it to open settings. On the **System tray** tab, assign **Change wallpapers**, **Open settings**, or **Do nothing** to either gesture. Tick **Minimize to system tray** and save to make the Minimize button hide the settings window from the taskbar. The right-click menu offers **Open settings**, **Change wallpapers now**, and **Exit**. Closing settings keeps the app running. Windows may place the icon in the tray overflow menu.
 

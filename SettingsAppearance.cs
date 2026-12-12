@@ -207,7 +207,18 @@ internal static class SettingsAppearance
             using (var back = new SolidBrush(selected ? Selection : Sunken)) e.Graphics.FillRectangle(back, e.Bounds);
             if (selected && e.ColumnIndex == 0) { using var bar = new SolidBrush(Accent); e.Graphics.FillRectangle(bar, e.Bounds.X, e.Bounds.Y + 3, 3, e.Bounds.Height - 6); }
             var colour = e.Item.ForeColor == view.ForeColor || e.Item.ForeColor == Ink ? (selected ? SelectionInk : Ink) : e.Item.ForeColor;
-            var text = Rectangle.FromLTRB(e.Bounds.Left + 8, e.Bounds.Top, e.Bounds.Right - 4, e.Bounds.Bottom);
+            var textLeft = e.Bounds.Left + 8;
+            if (view.CheckBoxes && e.ColumnIndex == 0)
+            {
+                // Draw over the native state-icon area so clicks and Space still toggle the item.
+                var scale = Scale(view);
+                var state = view.GetItemRect(e.ItemIndex, ItemBoundsPortion.Icon);
+                var size = 16 * scale;
+                var box = new RectangleF(e.Bounds.Left + 4 * scale, e.Bounds.Top + (e.Bounds.Height - size) / 2, size, size);
+                ThemedCheckBox.PaintBox(e.Graphics, box, e.Item.Checked, false, scale);
+                textLeft = (int)Math.Max(box.Right + 8 * scale, state.Right + 2);
+            }
+            var text = Rectangle.FromLTRB(textLeft, e.Bounds.Top, e.Bounds.Right - 4, e.Bounds.Bottom);
             TextRenderer.DrawText(e.Graphics, e.SubItem.Text, view.Font, text, colour,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         };
@@ -318,20 +329,7 @@ internal static class ThemedCheckBox
         var size = 16 * scale;
         var box = new RectangleF(1 * scale, (check.Height - size) / 2, size, size);
         var hover = check.Enabled && check.ClientRectangle.Contains(check.PointToClient(Cursor.Position));
-        using (var path = SettingsAppearance.Rounded(box, 4 * scale))
-        {
-            using var fill = new SolidBrush(check.Checked ? (hover ? SettingsAppearance.AccentHover : SettingsAppearance.Accent) : BoxFill);
-            g.FillPath(fill, path);
-            if (!check.Checked) { using var pen = new Pen(hover ? SettingsAppearance.AccentText : BoxBorder, 1.5f * scale); g.DrawPath(pen, path); }
-        }
-        if (check.Checked)
-        {
-            using var tick = new Pen(SettingsAppearance.AccentInk, 2f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-            g.DrawLines(tick, [
-                new PointF(box.X + box.Width * 0.24f, box.Y + box.Height * 0.52f),
-                new PointF(box.X + box.Width * 0.43f, box.Y + box.Height * 0.70f),
-                new PointF(box.X + box.Width * 0.77f, box.Y + box.Height * 0.32f)]);
-        }
+        PaintBox(g, box, check.Checked, hover, scale);
         if (check.Focused)
         {
             using var path = SettingsAppearance.Rounded(RectangleF.Inflate(box, 2.5f * scale, 2.5f * scale), 6 * scale);
@@ -341,6 +339,27 @@ internal static class ThemedCheckBox
         var text = Rectangle.FromLTRB((int)(box.Right + 7 * scale), 0, check.Width, check.Height);
         TextRenderer.DrawText(g, check.Text, check.Font, text, check.Enabled ? SettingsAppearance.Ink : SettingsAppearance.Muted,
             TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+    }
+
+    public static void PaintBox(Graphics g, RectangleF box, bool isChecked, bool hover, float scale)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = SettingsAppearance.Rounded(box, 4 * scale))
+        {
+            using var fill = new SolidBrush(isChecked ? (hover ? SettingsAppearance.AccentHover : SettingsAppearance.Accent) : BoxFill);
+            g.FillPath(fill, path);
+            if (!isChecked) { using var pen = new Pen(hover ? SettingsAppearance.AccentText : BoxBorder, 1.5f * scale); g.DrawPath(pen, path); }
+        }
+        if (isChecked)
+        {
+            using var tick = new Pen(SettingsAppearance.AccentInk, 2f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            g.DrawLines(tick, [
+                new PointF(box.X + box.Width * 0.24f, box.Y + box.Height * 0.52f),
+                new PointF(box.X + box.Width * 0.43f, box.Y + box.Height * 0.70f),
+                new PointF(box.X + box.Width * 0.77f, box.Y + box.Height * 0.32f)]);
+        }
+        g.SmoothingMode = smoothing;
     }
 }
 

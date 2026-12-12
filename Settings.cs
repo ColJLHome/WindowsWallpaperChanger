@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace WallpaperChanger;
 
@@ -24,6 +25,10 @@ internal sealed class Settings
     public const TrayClickAction DefaultTrayDoubleClick = TrayClickAction.OpenSettings;
 
     public List<string> Folders { get; set; } = [];
+    // Folders kept in the list but not used for wallpapers (unticked in settings).
+    public List<string> DisabledFolders { get; set; } = [];
+    [JsonIgnore]
+    public IReadOnlyList<string> EnabledFolders => Folders.Where(folder => !DisabledFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)).ToList();
     public int IntervalSeconds { get; set; } = 300;
     public bool IncludeSubfolders { get; set; } = true;
     public const int MaximumSizePercent = 1000;
@@ -44,6 +49,7 @@ internal sealed class Settings
         if (!File.Exists(FilePath)) return new();
         var settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new();
         settings.Folders = (settings.Folders ?? []).Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        settings.DisabledFolders = (settings.DisabledFolders ?? []).Where(p => settings.Folders.Contains(p, StringComparer.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         settings.IntervalSeconds = Math.Clamp(settings.IntervalSeconds, 10, 604800);
         settings.MinimumWidthPercent = Math.Clamp(settings.MinimumWidthPercent, 0, MaximumSizePercent);
         settings.MinimumHeightPercent = Math.Clamp(settings.MinimumHeightPercent, 0, MaximumSizePercent);

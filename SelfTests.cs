@@ -502,6 +502,10 @@ internal static class SelfTests
             singleClick.SelectedItem = singleClick.Items.Cast<object>().Single(item => item.ToString() == "Open settings");
             doubleClick.SelectedItem = doubleClick.Items.Cast<object>().Single(item => item.ToString() == "Do nothing");
             var saveButton = (Button)form.Controls.Find("SaveSettings", true).Single();
+            var folderRows = form.Controls.Find("FolderList", true).OfType<ListView>().Single();
+            Check(folderRows.CheckBoxes && folderRows.Items.Cast<ListViewItem>().All(item => item.Checked), "Folders are ticked (in use) by default");
+            folderRows.Items[1].Checked = false;
+            Check(folderRows.Items[1].SubItems[1].Text.StartsWith("Off"), "Unticking a folder marks it as not used");
             minimizeToTray.Checked = true;
             MinimizeWindow(form);
             Check(form.Visible && form.WindowState == FormWindowState.Minimized, "Unsaved minimize changes leave taskbar behavior in effect");
@@ -509,6 +513,8 @@ internal static class SelfTests
             saveButton.PerformClick();
             Check(saved?.MinimumWidthPercent == 50 && saved.MinimumHeightPercent == 75, "Save edited width and height percentages from settings window");
             Check(saved?.MissingImageRetentionDays == 14, "Save the edited archive period from the settings window");
+            Check(saved?.Folders.Count == 2 && saved.DisabledFolders.SequenceEqual([@"\\server\photos"]) && saved.EnabledFolders.SequenceEqual([temporary]),
+                "Save unticked folders as disabled and keep them out of the scanned folders");
             var savedTrayActions = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(saved));
             Check(savedTrayActions?.TraySingleClick == TrayClickAction.OpenSettings && savedTrayActions.TrayDoubleClick == TrayClickAction.DoNothing,
                 "Save and reload the selected tray click actions");
@@ -657,12 +663,46 @@ internal static class SelfTests
                 pagePreview.Save(Path.Combine(Path.GetTempPath(), $"WallpaperChanger-settings-{page.Text.Replace(' ', '-')}.png"));
                 Check(InteractiveControlsFit(form), $"{page.Text} controls fit at minimum window size");
             }
-            using var pathDialog = SettingsForm.CreatePathDialog(form.Font);
+            // Application.Run installs this in the real app; the folder tree resumes on it after background loads.
+            var previousContext = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            using var pathDialog = SettingsForm.CreatePathDialog(form.Font, [@"\\server\photos\summer"]);
             pathDialog.Show();
             Application.DoEvents();
             Check(InteractiveControlsFit(pathDialog), "Folder path dialog buttons and input fit without clipping");
+            var folderTree = (TreeView)pathDialog.Controls.Find("FolderTree", true).Single();
+            var pathBox = (TextBox)pathDialog.Controls.Find("FolderPath", true).Single();
+            var addFolderButton = (Button)pathDialog.Controls.Find("AddFolder", true).Single();
+            Check(folderTree.Nodes.Cast<TreeNode>().Any(node => node.Name == "ThisPC") && folderTree.Nodes.Cast<TreeNode>().Any(node => node.Name == "Network"),
+                "Folder picker shows This PC and Network in a tree");
+            pathBox.Text = "";
+            Check(!addFolderButton.Enabled, "Add folder is disabled while no folder is chosen");
+            var nestedFolder = Path.Combine(temporary, "nested");
+            pathBox.Text = nestedFolder;
+            var reveal = FolderPickerDialog.RevealAsync(pathDialog, nestedFolder);
+            for (var wait = 0; wait < 200 && (!reveal.IsCompleted || pathBox.Text != nestedFolder || !string.Equals(folderTree.SelectedNode?.ToolTipText, nestedFolder, StringComparison.OrdinalIgnoreCase)); wait++)
+            { Application.DoEvents(); Thread.Sleep(50); }
+            if (!string.Equals(folderTree.SelectedNode?.ToolTipText, nestedFolder, StringComparison.OrdinalIgnoreCase))
+                Console.Error.WriteLine($"reveal {reveal.Status} {reveal.Exception?.GetBaseException().Message} selected '{folderTree.SelectedNode?.FullPath}' tip '{folderTree.SelectedNode?.ToolTipText}' box '{pathBox.Text}' want '{nestedFolder}'");
+            Check(string.Equals(folderTree.SelectedNode?.ToolTipText, nestedFolder, StringComparison.OrdinalIgnoreCase) && addFolderButton.Enabled,
+                "Typing a path and pressing Enter reveals that folder in the tree");
+            var networkNode = folderTree.Nodes.Cast<TreeNode>().Single(node => node.Name == "Network");
+            networkNode.Expand();
+            for (var wait = 0; wait < 100 && !networkNode.Nodes.Cast<TreeNode>().Any(node => node.Text == @"\\server\photos"); wait++) { Application.DoEvents(); Thread.Sleep(20); }
+            Check(networkNode.Nodes.Cast<TreeNode>().Any(node => node.Text == @"\\server\photos"), "Network shares already in use are offered in the folder picker");
+            Application.DoEvents();
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+            // Show the opening state for the preview: roots with This PC expanded.
+            folderTree.CollapseAll();
+            folderTree.Nodes.Cast<TreeNode>().Single(node => node.Name == "ThisPC").Expand();
+            folderTree.SelectedNode = folderTree.Nodes[0];
+            folderTree.Nodes[0].EnsureVisible();
+            // TreeView contents are not captured by DrawToBitmap, so copy the dialog from the screen.
+            pathDialog.TopMost = true;
+            pathDialog.Activate();
+            for (var paint = 0; paint < 10; paint++) { Application.DoEvents(); Thread.Sleep(30); }
             using var dialogPreview = new Bitmap(pathDialog.Width, pathDialog.Height);
-            pathDialog.DrawToBitmap(dialogPreview, new Rectangle(Point.Empty, pathDialog.Size));
+            using (var screenCopy = Graphics.FromImage(dialogPreview)) screenCopy.CopyFromScreen(pathDialog.Location, Point.Empty, pathDialog.Size);
             dialogPreview.Save(Path.Combine(Path.GetTempPath(), "WallpaperChanger-folder-dialog.png"));
             pathDialog.Close();
             using var detailsDialog = SettingsForm.CreateFolderDetailsDialog(missingResult, form.Font);

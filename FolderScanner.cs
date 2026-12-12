@@ -32,7 +32,7 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
 
     public async Task<FolderResult[]> ScanAsync(Settings settings, IReadOnlyList<WallpaperMonitor> monitors, bool waitForProgress = true)
     {
-        var configured = settings.Folders.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var configured = settings.EnabledFolders.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var path in completed.Keys.Where(path => !configured.Contains(path)).ToArray())
             completed.Remove(path);
         foreach (var path in pending.Keys.Where(path => !configured.Contains(path) && pending[path].Job.IsCompleted).ToArray())
@@ -40,7 +40,7 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
 
         // Keep at most one outstanding scan per location, even when an SMB call stalls.
         var filterKey = $"{settings.MinimumWidthPercent}:{settings.MinimumHeightPercent}:" + string.Join(";", monitors.Select(monitor => $"{monitor.Width}x{monitor.Height}"));
-        var jobs = settings.Folders.Distinct(StringComparer.OrdinalIgnoreCase)
+        var jobs = settings.EnabledFolders.Distinct(StringComparer.OrdinalIgnoreCase)
             .Select(path => ScanWithTimeoutAsync(path, settings.IncludeSubfolders, monitors, settings.MinimumWidthPercent, settings.MinimumHeightPercent, filterKey, waitForProgress)).ToArray();
         return await Task.WhenAll(jobs);
     }
