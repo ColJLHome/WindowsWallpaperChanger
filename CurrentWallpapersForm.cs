@@ -94,7 +94,9 @@ internal sealed class CurrentWallpapersForm : Form
             var image = await Task.Run(() => LoadThumbnail(selected.LocalPreview ?? selected.Path));
             if (IsDisposed || version != previewVersion) { image.Dispose(); return; }
             preview.Image = image;
-            detail.Text = "Deletes the original file. Windows uses the Recycle Bin where available.";
+            detail.Text = CanRecycle(selected.Path)
+                ? "Deletes the original file to the Recycle Bin."
+                : "Deletes the original file permanently (network and removable drives have no Recycle Bin).";
             delete.Enabled = true;
         }
         catch (Exception ex)
@@ -107,12 +109,20 @@ internal sealed class CurrentWallpapersForm : Form
     private void DeleteSelected()
     {
         if (!delete.Enabled || wallpapers.SelectedItem is not ShownWallpaper selected) return;
-        if (MessageBox.Show(this, $"Delete this original wallpaper file?\n\n{selected.Label}\n{selected.Path}\n\nWindows will send it to the Recycle Bin where supported. Network shares and some drives may require permanent deletion; Windows will ask before proceeding.",
-            "Delete wallpaper file?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        var recyclable = CanRecycle(selected.Path);
+        var outcome = recyclable
+            ? "It will be sent to the Recycle Bin."
+            : "This file is on a network or removable drive, which has no Recycle Bin. It will be PERMANENTLY deleted and cannot be recovered.";
+        if (MessageBox.Show(this, $"Delete this original wallpaper file?\n\n{selected.Label}\n{selected.Path}\n\n{outcome}",
+            recyclable ? "Delete wallpaper file?" : "Permanently delete wallpaper file?",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         try
         {
-            // Keep shell confirmation enabled: it must warn if recycling is unavailable.
-            FileSystem.DeleteFile(selected.Path, UIOption.AllDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+            // This window's prompt is the only confirmation; it already states whether deletion is permanent.
+            if (recyclable)
+                FileSystem.DeleteFile(selected.Path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+            else
+                File.Delete(selected.Path);
             DeletedPaths.Add(selected.Path);
             for (var i = wallpapers.Items.Count - 1; i >= 0; i--)
                 if (string.Equals(((ShownWallpaper)wallpapers.Items[i]).Path, selected.Path, StringComparison.OrdinalIgnoreCase))
@@ -125,6 +135,19 @@ internal sealed class CurrentWallpapersForm : Form
         {
             MessageBox.Show(this, "Could not delete the file:\n\n" + ex.Message, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    /// <summary>Only local fixed drives have a Recycle Bin; NAS shares, mapped drives and removable media do not.</summary>
+    internal static bool CanRecycle(string filePath)
+    {
+        try
+        {
+            var full = System.IO.Path.GetFullPath(filePath);
+            if (full.StartsWith(@"\\", StringComparison.Ordinal)) return false;
+            var root = System.IO.Path.GetPathRoot(full);
+            return !string.IsNullOrEmpty(root) && new DriveInfo(root).DriveType == DriveType.Fixed;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or UnauthorizedAccessException) { return false; }
     }
 
     protected override void Dispose(bool disposing)

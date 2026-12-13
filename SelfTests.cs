@@ -623,6 +623,8 @@ internal static class SelfTests
                 Check(!deleteButton.Enabled && imagePreview.Image == null, "Unavailable wallpaper cannot be deleted using a stale preview");
                 chooser.Close();
                 Check(File.Exists(wallpaperPath) && chooser.DeletedPaths.Count == 0, "Closing the wallpaper chooser does not delete files");
+                Check(!CurrentWallpapersForm.CanRecycle(@"\\nas\photos\image.jpg") && CurrentWallpapersForm.CanRecycle(Path.Combine(Environment.SystemDirectory, "x.png")),
+                    "Network shares are treated as permanent deletion and local fixed drives as recyclable");
             }
             var sunsetPath = Path.Combine(temporary, "Dawn over the lake.png");
             using (var sunset = new Bitmap(1600, 900))
