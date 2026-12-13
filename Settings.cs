@@ -30,6 +30,9 @@ internal sealed class Settings
     [JsonIgnore]
     public IReadOnlyList<string> EnabledFolders => Folders.Where(folder => !DisabledFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)).ToList();
     public int IntervalSeconds { get; set; } = 300;
+    // Hold automatic changes until the keyboard and mouse have been left alone for a while.
+    public bool WaitForIdleInput { get; set; } = true;
+    public int IdleSeconds { get; set; } = InputIdle.DefaultSeconds;
     public bool IncludeSubfolders { get; set; } = true;
     public const int MaximumSizePercent = 100;
     public int MinimumWidthPercent { get; set; }
@@ -51,6 +54,7 @@ internal sealed class Settings
         settings.Folders = (settings.Folders ?? []).Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         settings.DisabledFolders = (settings.DisabledFolders ?? []).Where(p => settings.Folders.Contains(p, StringComparer.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         settings.IntervalSeconds = Math.Clamp(settings.IntervalSeconds, 10, 604800);
+        settings.IdleSeconds = Math.Clamp(settings.IdleSeconds, InputIdle.MinimumSeconds, InputIdle.MaximumSeconds);
         settings.MinimumWidthPercent = Math.Clamp(settings.MinimumWidthPercent, 0, MaximumSizePercent);
         settings.MinimumHeightPercent = Math.Clamp(settings.MinimumHeightPercent, 0, MaximumSizePercent);
         settings.MissingImageRetentionDays = Math.Clamp(settings.MissingImageRetentionDays, 1, MaximumArchiveDays);

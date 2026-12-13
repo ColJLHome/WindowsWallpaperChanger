@@ -296,7 +296,7 @@ internal sealed class TrayApplication : ApplicationContext
             {
                 var requestedManually = manualChange;
                 manualChange = false;
-                var result = await RotateAsync(desktop, monitors, waitForIdle: !requestedManually);
+                var result = await RotateAsync(desktop, monitors, waitForIdle: !requestedManually && settings.WaitForIdleInput);
                 if (exiting || choosingWallpaper || version != settingsVersion) return;
                 if (result == RotationResult.Handled) RefreshNowShowing(desktop, monitors);
                 if (result != RotationResult.Deferred)
@@ -347,7 +347,7 @@ internal sealed class TrayApplication : ApplicationContext
         }
         // Fullscreen protection is per monitor. Input in a game should not
         // defer scheduled rotations on the other displays.
-        if (waitForIdle && covered.Count == 0 && !InputIdle.CanRotate()) return DeferRotation();
+        if (waitForIdle && covered.Count == 0 && !InputIdle.CanRotate(settings.IdleSeconds)) return DeferRotation();
         // Reserve the actual wallpapers of paused screens, including those set
         // outside this process, so rotating other screens cannot duplicate them.
         var rotatingIds = available.Select(monitor => monitor.Id).ToHashSet();
@@ -394,7 +394,7 @@ internal sealed class TrayApplication : ApplicationContext
             if (!StillCurrent(desktop, monitors, onlyMonitors, version)) return RotationResult.Deferred;
             // A fullscreen window can open or move while a network copy runs.
             covered = FullscreenWindows.CoveredMonitors(monitors);
-            if (waitForIdle && covered.Count == 0 && !InputIdle.CanRotate()) return DeferRotation();
+            if (waitForIdle && covered.Count == 0 && !InputIdle.CanRotate(settings.IdleSeconds)) return DeferRotation();
             // Leaving Span would stretch the old composite across a monitor that
             // a fullscreen app has kept. Wait for the next change instead.
             if (desktop.Position == WallpaperFit.Span && covered.Count > 0 && monitors.Count > 1) return RotationResult.Deferred;
@@ -478,7 +478,7 @@ internal sealed class TrayApplication : ApplicationContext
             // composite only if every newly covered monitor already keeps its picture.
             var covered = FullscreenWindows.CoveredMonitors(monitors);
             if (!covered.IsSubsetOf(keptIds)) return RotationResult.Deferred;
-            if (waitForIdle && covered.Count == 0 && !InputIdle.CanRotate()) return DeferRotation();
+            if (waitForIdle && covered.Count == 0 && !InputIdle.CanRotate(settings.IdleSeconds)) return DeferRotation();
             var updateAccent = accentColour.BeforeChange(settings.AccentColour, DateTime.UtcNow);
             try
             {
@@ -590,7 +590,7 @@ internal sealed class TrayApplication : ApplicationContext
 
     private RotationResult DeferRotation()
     {
-        Status = $"Wallpaper change waiting for {InputIdle.RequiredSeconds} seconds without keyboard or mouse input.";
+        Status = $"Wallpaper change waiting for {settings.IdleSeconds:N0} seconds without keyboard or mouse input.";
         return RotationResult.Deferred;
     }
 

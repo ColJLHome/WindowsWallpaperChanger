@@ -20,6 +20,12 @@ internal sealed class SettingsForm : Form
     private readonly NumericUpDown minimumHeight = new() { Name = "MinimumHeightPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
     private readonly NumericUpDown retentionDays = new() { Name = "MissingImageRetentionDays", AccessibleName = "Days to keep missing images in the catalog", Minimum = 1, Maximum = Settings.MaximumArchiveDays, Width = 110, ThousandsSeparator = true };
     private readonly CheckBox recursive = new() { Text = "Include subfolders", AutoSize = true };
+    private readonly CheckBox waitForIdle = new() { Name = nameof(Settings.WaitForIdleInput), AutoSize = true };
+    private readonly NumericUpDown idleSeconds = new()
+    {
+        Name = nameof(Settings.IdleSeconds), AccessibleName = "Seconds without keyboard or mouse input before changing wallpaper",
+        Minimum = InputIdle.MinimumSeconds, Maximum = InputIdle.MaximumSeconds, Width = 100, ThousandsSeparator = true
+    };
     private readonly ComboBox traySingleClick;
     private readonly ComboBox trayDoubleClick;
     private readonly CheckBox minimizeToTray = new() { Name = nameof(Settings.MinimizeToTray), Text = "Minimize to system tray", AutoSize = true };
@@ -72,6 +78,7 @@ internal sealed class SettingsForm : Form
         SettingsAppearance.AddRow(layout, tabs, SizeType.Percent, 100);
         var collection = AddSettingsPage(tabs, "File locations");
         var imageSize = AddSettingsPage(tabs, "Image size");
+        var rotation = AddSettingsPage(tabs, "Rotation");
         var systemTray = AddSettingsPage(tabs, "System tray");
         var accentPage = AddSettingsPage(tabs, "Accent colour");
         folderList.Columns.Add("Folder", 330);
@@ -160,7 +167,7 @@ internal sealed class SettingsForm : Form
         minimumHeight.ValueChanged += (_, _) => UpdateSizeExample();
         UpdateSizeExample();
 
-        SettingsAppearance.AddRow(imageSize, SettingsAppearance.Heading("Rotation interval", 15));
+        SettingsAppearance.AddRow(rotation, new Label { Text = "Change wallpapers", AutoSize = true, Margin = new Padding(0, 0, 0, 4) });
         var timing = SettingsAppearance.Flow();
         timing.Controls.Add(new Label { Text = "Every", AutoSize = true, Margin = new Padding(0, 3, 8, 0) });
         interval.Value = settings.IntervalSeconds;
@@ -169,10 +176,27 @@ internal sealed class SettingsForm : Form
         interval.Margin = new Padding(0, 0, 8, 0);
         timing.Controls.Add(interval);
         timing.Controls.Add(new Label { Text = "seconds", AutoSize = true, Padding = new Padding(0, 3, 0, 0), ForeColor = SettingsAppearance.Muted });
-        SettingsAppearance.AddRow(imageSize, timing);
+        SettingsAppearance.AddRow(rotation, timing);
         var minimumInterval = SettingsAppearance.Copy("Minimum interval is 10 seconds.");
         minimumInterval.Margin = new Padding(0, 8, 0, 0);
-        SettingsAppearance.AddRow(imageSize, minimumInterval);
+        SettingsAppearance.AddRow(rotation, minimumInterval);
+        var idleRow = SettingsAppearance.Flow();
+        idleRow.Margin = new Padding(0, 20, 0, 0);
+        waitForIdle.Text = "Wait until there has been no keyboard or mouse input for";
+        waitForIdle.Checked = settings.WaitForIdleInput;
+        waitForIdle.Margin = new Padding(0, 3, 8, 0);
+        idleRow.Controls.Add(waitForIdle);
+        idleSeconds.Value = Math.Clamp(settings.IdleSeconds, InputIdle.MinimumSeconds, InputIdle.MaximumSeconds);
+        idleSeconds.Margin = new Padding(0, 0, 8, 0);
+        idleSeconds.Enabled = waitForIdle.Checked;
+        waitForIdle.CheckedChanged += (_, _) => idleSeconds.Enabled = waitForIdle.Checked;
+        idleRow.Controls.Add(idleSeconds);
+        idleRow.Controls.Add(new Label { Text = "seconds", AutoSize = true, Padding = new Padding(0, 3, 0, 0), ForeColor = SettingsAppearance.Muted });
+        SettingsAppearance.AddRow(rotation, idleRow);
+        var idleHelp = SettingsAppearance.Copy("Stops the wallpaper changing while you are working. Changes you ask for, such as Change now, always happen straight away.");
+        idleHelp.Margin = new Padding(24, 4, 0, 0);
+        idleHelp.MaximumSize = new Size(520, 0);
+        SettingsAppearance.AddRow(rotation, idleHelp);
         SettingsAppearance.AddRow(accentPage, new Label { Text = "Windows accent colour", AutoSize = true, Margin = new Padding(0, 0, 0, 4) });
         AccentOption[] accentOptions =
         [
@@ -463,6 +487,8 @@ internal sealed class SettingsForm : Form
                 Folders = folderList.Items.Cast<ListViewItem>().Select(item => item.Text).ToList(),
                 DisabledFolders = folderList.Items.Cast<ListViewItem>().Where(item => !item.Checked).Select(item => item.Text).ToList(),
                 IntervalSeconds = (int)interval.Value,
+                WaitForIdleInput = waitForIdle.Checked,
+                IdleSeconds = (int)idleSeconds.Value,
                 IncludeSubfolders = recursive.Checked,
                 MinimumWidthPercent = (int)minimumWidth.Value,
                 MinimumHeightPercent = (int)minimumHeight.Value,

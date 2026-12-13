@@ -205,6 +205,7 @@ internal static class SelfTests
             Check(InputIdle.HasBeenIdle(31_000, 1_000), "Automatic changes can run after 30 seconds of inactivity");
             Check(InputIdle.HasBeenIdle(25_000, unchecked((uint)-5_000)), "Input idle detection handles Windows tick count wraparound");
             Check(!InputIdle.HasBeenIdle(10_000, 10_001), "A slightly future input timestamp does not trigger rotation");
+            Check(!InputIdle.HasBeenIdle(90_999, 1_000, 90) && InputIdle.HasBeenIdle(91_000, 1_000, 90), "A custom no-input wait is honoured");
             var leftScreen = new Rectangle(-1920, 0, 1920, 1080);
             var rightScreen = new Rectangle(0, 0, 2560, 1440);
             Check(FullscreenWindows.Covers(leftScreen, leftScreen), "Detect exact fullscreen coverage on a negative-coordinate monitor");
@@ -486,9 +487,17 @@ internal static class SelfTests
             form.ShowInForeground();
             Check(form.Visible, "Reopen hidden settings window from tray");
             var tabs = form.Controls[0].Controls.OfType<TabControl>().Single();
-            Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Image size", "System tray", "Accent colour" }),
-                "Show four settings pages with file locations first");
-            tabs.SelectedIndex = 2;
+            Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Image size", "Rotation", "System tray", "Accent colour" }),
+                "Show five settings pages with file locations first");
+            var waitForIdleBox = (CheckBox)form.Controls.Find(nameof(Settings.WaitForIdleInput), true).Single();
+            Check(waitForIdleBox.Checked && waitForIdleBox.Parent?.Parent?.Parent == tabs.TabPages[2], "Waiting for no input is on by default and lives on the Rotation page");
+            Check(form.Controls.Find("IntervalSeconds", true).Single().Parent?.Parent?.Parent == tabs.TabPages[2], "The change interval is on the Rotation page");
+            var idleSecondsInput = (NumericUpDown)form.Controls.Find(nameof(Settings.IdleSeconds), true).Single();
+            Check(idleSecondsInput.Value == 30 && idleSecondsInput.Enabled, "The no-input wait defaults to 30 seconds and can be edited");
+            idleSecondsInput.Value = 90;
+            waitForIdleBox.Checked = false;
+            Check(!idleSecondsInput.Enabled, "The no-input seconds box is greyed out while the wait is off");
+            tabs.SelectedIndex = 3;
             var startupButton = (Button)form.Controls.Find("RunAtLogin", true).Single();
             Check(startupButton.Text == "Run at login: Off", "Show disabled login startup state");
             startupButton.PerformClick();
@@ -525,6 +534,8 @@ internal static class SelfTests
             saveButton.PerformClick();
             Check(saved?.MinimumWidthPercent == 50 && saved.MinimumHeightPercent == 75, "Save edited width and height percentages from settings window");
             Check(saved?.MissingImageRetentionDays == 14, "Save the edited archive period from the settings window");
+            Check(saved?.WaitForIdleInput == false, "Save turning off the wait for no input");
+            Check(saved?.IdleSeconds == 90, "Save the edited no-input wait in seconds");
             Check(saved?.Folders.Count == 2 && saved.DisabledFolders.SequenceEqual([@"\\server\photos"]) && saved.EnabledFolders.SequenceEqual([temporary]),
                 "Save unticked folders as disabled and keep them out of the scanned folders");
             var savedTrayActions = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(saved));
@@ -541,7 +552,7 @@ internal static class SelfTests
             MinimizeWindow(form);
             Check(!form.Visible, "Minimize hides settings when minimize to tray is enabled");
             form.ShowInForeground();
-            Check(form.Visible && form.WindowState == FormWindowState.Maximized && tabs.SelectedIndex == 2,
+            Check(form.Visible && form.WindowState == FormWindowState.Maximized && tabs.SelectedIndex == 3,
                 "Reopening from the tray restores the selected page and maximized window");
             form.WindowState = FormWindowState.Normal;
             minimizeToTray.Checked = false;
