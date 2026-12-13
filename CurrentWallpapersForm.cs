@@ -109,31 +109,39 @@ internal sealed class CurrentWallpapersForm : Form
     private void DeleteSelected()
     {
         if (!delete.Enabled || wallpapers.SelectedItem is not ShownWallpaper selected) return;
-        var recyclable = CanRecycle(selected.Path);
+        if (!ConfirmAndDelete(this, selected.Label, selected.Path)) return;
+        DeletedPaths.Add(selected.Path);
+        for (var i = wallpapers.Items.Count - 1; i >= 0; i--)
+            if (string.Equals(((ShownWallpaper)wallpapers.Items[i]).Path, selected.Path, StringComparison.OrdinalIgnoreCase))
+                wallpapers.Items.RemoveAt(i);
+        if (wallpapers.Items.Count > 0) wallpapers.SelectedIndex = 0;
+        else detail.Text = "Deleted. Close this window to resume wallpaper rotation.";
+    }
+
+    /// <summary>Asks once, saying whether the file goes to the Recycle Bin or is gone for good, then deletes it.</summary>
+    internal static bool ConfirmAndDelete(IWin32Window? owner, string label, string filePath)
+    {
+        var recyclable = CanRecycle(filePath);
         var outcome = recyclable
             ? "It will be sent to the Recycle Bin."
             : "This file is on a network or removable drive, which has no Recycle Bin. It will be PERMANENTLY deleted and cannot be recovered.";
-        if (MessageBox.Show(this, $"Delete this original wallpaper file?\n\n{selected.Label}\n{selected.Path}\n\n{outcome}",
+        if (MessageBox.Show(owner, $"Delete this original wallpaper file?\n\n{label}\n{filePath}\n\n{outcome}",
             recyclable ? "Delete wallpaper file?" : "Permanently delete wallpaper file?",
-            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return false;
         try
         {
-            // This window's prompt is the only confirmation; it already states whether deletion is permanent.
+            // This prompt is the only confirmation; it already states whether deletion is permanent.
             if (recyclable)
-                FileSystem.DeleteFile(selected.Path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+                FileSystem.DeleteFile(filePath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
             else
-                File.Delete(selected.Path);
-            DeletedPaths.Add(selected.Path);
-            for (var i = wallpapers.Items.Count - 1; i >= 0; i--)
-                if (string.Equals(((ShownWallpaper)wallpapers.Items[i]).Path, selected.Path, StringComparison.OrdinalIgnoreCase))
-                    wallpapers.Items.RemoveAt(i);
-            if (wallpapers.Items.Count > 0) wallpapers.SelectedIndex = 0;
-            else detail.Text = "Deleted. Close this window to resume wallpaper rotation.";
+                File.Delete(filePath);
+            return true;
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) { return false; }
         catch (Exception ex)
         {
-            MessageBox.Show(this, "Could not delete the file:\n\n" + ex.Message, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(owner, "Could not delete the file:\n\n" + ex.Message, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
         }
     }
 

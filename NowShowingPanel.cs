@@ -11,6 +11,7 @@ internal sealed record NowShowingItem(string Monitor, Size Resolution, string Pa
 // proportions, with the picture's name, folder and monitor written underneath,
 // and a thin bar along the bottom counting down to the next change. Drag a
 // thumbnail sideways to put the monitors in the order they sit on the desk.
+// Hovering a thumbnail shows a delete button in its top-right corner.
 internal sealed class NowShowingPanel : Control
 {
     private const int ThumbHeight = 76, MinColumn = 180, Gap = 28, BarHeight = 3;
@@ -20,7 +21,7 @@ internal sealed class NowShowingPanel : Control
     private readonly System.Windows.Forms.Timer clock = new() { Interval = 1000 };
     private readonly Font nameFont;
     private readonly ToolTip hint = new();
-    private int dragIndex = -1;
+    private int dragIndex = -1, hoverIndex = -1, pressedDelete = -1;
     private bool dragging;
     private Point pressPoint;
     private float grabOffset, pointerX;
@@ -28,6 +29,8 @@ internal sealed class NowShowingPanel : Control
 
     // Raised with the monitor IDs in their new left-to-right order after a drop.
     public event Action<IReadOnlyList<string>>? Rearranged;
+    // Raised when a thumbnail's delete button is clicked.
+    public event Action<NowShowingItem>? DeleteRequested;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public Func<(DateTime NextUtc, TimeSpan Interval)>? Schedule { get; set; }
@@ -59,6 +62,7 @@ internal sealed class NowShowingPanel : Control
         foreach (var image in images) image?.Dispose();
         items.Clear(); images.Clear(); failed.Clear();
         foreach (var item in shown) { items.Add(item); images.Add(null); failed.Add(false); }
+        hoverIndex = pressedDelete = -1;
         AccessibleDescription = string.Join("; ", items.Select(item => $"{item.Monitor}: {System.IO.Path.GetFileName(item.Path)}"));
         hint.SetToolTip(this, items.Count > 1 ? "Drag the thumbnails to match how your monitors are arranged" : null);
         Invalidate();
@@ -92,12 +96,43 @@ internal sealed class NowShowingPanel : Control
     private List<int> Identity() => Enumerable.Range(0, items.Count).ToList();
 
     private int HitTest(Point point) =>
-        items.Count < 2 ? -1 : Slots(Identity()).FirstOrDefault(slot => slot.Column.Contains(point), new Slot(-1, default, default)).Index;
+        items.Count < 2 ? -1 : ColumnAt(point);
+
+    private int ColumnAt(Point point) =>
+        items.Count == 0 ? -1 : Slots(Identity()).FirstOrDefault(slot => slot.Column.Contains(point), new Slot(-1, default, default)).Index;
+
+    // The delete button sits inside the thumbnail's top-right corner.
+    private RectangleF DeleteButton(RectangleF thumb)
+    {
+        var scale = SettingsAppearance.Scale(this);
+        var size = Math.Min(24 * scale, Math.Min(thumb.Width, thumb.Height) - 8 * scale);
+        return new RectangleF(thumb.Right - size - 4 * scale, thumb.Y + 4 * scale, size, size);
+    }
+
+    internal RectangleF DeleteButtonBounds(int index) => DeleteButton(Slots(Identity()).First(slot => slot.Index == index).Thumb);
+
+    private int DeleteHitTest(Point point)
+    {
+        if (items.Count == 0 || dragging) return -1;
+        foreach (var slot in Slots(Identity()))
+            if (DeleteButton(slot.Thumb).Contains(point)) return slot.Index;
+        return -1;
+    }
+
+    private void UpdateHover(Point point)
+    {
+        var index = ColumnAt(point);
+        if (index == hoverIndex) return;
+        hoverIndex = index;
+        Invalidate();
+    }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
+        pressedDelete = DeleteHitTest(e.Location);
+        if (pressedDelete >= 0) { Invalidate(); return; }
         dragIndex = HitTest(e.Location);
         if (dragIndex < 0) return;
         pressPoint = e.Location;
@@ -108,9 +143,14 @@ internal sealed class NowShowingPanel : Control
     {
         base.OnMouseMove(e);
         if (dragIndex >= 0 && !e.Button.HasFlag(MouseButtons.Left)) { EndDrag(); Invalidate(); }
+        if (!dragging) UpdateHover(e.Location);
         if (dragIndex < 0)
         {
-            Cursor = HitTest(e.Location) >= 0 ? Cursors.Hand : Cursors.Default;
+            var overDelete = DeleteHitTest(e.Location);
+            Cursor = overDelete >= 0 || HitTest(e.Location) >= 0 ? Cursors.Hand : Cursors.Default;
+            var tip = overDelete >= 0 ? "Delete this wallpaper file"
+                : items.Count > 1 ? "Drag the thumbnails to match how your monitors are arranged" : null;
+            if (hint.GetToolTip(this) != (tip ?? "")) hint.SetToolTip(this, tip);
             return;
         }
         if (!dragging)
@@ -148,6 +188,14 @@ internal sealed class NowShowingPanel : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left && pressedDelete >= 0)
+        {
+            var pressed = pressedDelete;
+            pressedDelete = -1;
+            Invalidate();
+            if (DeleteHitTest(e.Location) == pressed) DeleteRequested?.Invoke(items[pressed]);
+            return;
+        }
         if (e.Button != MouseButtons.Left || dragIndex < 0) return;
         var order = dragging ? dragOrder : null;
         EndDrag();
@@ -159,7 +207,7 @@ internal sealed class NowShowingPanel : Control
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (!dragging) Cursor = Cursors.Default;
+        if (!dragging) { Cursor = Cursors.Default; UpdateHover(new Point(-1, -1)); }
     }
 
     private void EndDrag()
@@ -224,6 +272,7 @@ internal sealed class NowShowingPanel : Control
                 var item = items[slot.Index];
                 var thumb = slot.Thumb;
                 DrawThumbnail(g, thumb, images[slot.Index], failed[slot.Index], scale);
+                if (!dragging && slot.Index == hoverIndex) DrawDeleteButton(g, DeleteButton(thumb), slot.Index == pressedDelete, scale);
                 var textX = (int)thumb.X;
                 var textY = (int)(thumb.Bottom + 8 * scale);
                 var width = (int)slot.Column.Width;
@@ -273,6 +322,26 @@ internal sealed class NowShowingPanel : Control
         g.Restore(state);
         using var pen = new Pen(Color.FromArgb(60, 255, 255, 255));
         g.DrawPath(pen, path);
+    }
+
+    // A dark rounded square with a white bin, readable over any wallpaper.
+    private static void DrawDeleteButton(Graphics g, RectangleF bounds, bool pressed, float scale)
+    {
+        if (bounds.Width < 8) return;
+        using (var path = SettingsAppearance.Rounded(bounds, 4 * scale))
+        using (var fill = new SolidBrush(pressed ? Color.FromArgb(230, 196, 43, 28) : Color.FromArgb(190, 20, 20, 20)))
+            g.FillPath(fill, path);
+        var u = bounds.Width / 24f;
+        float X(float v) => bounds.X + v * u;
+        float Y(float v) => bounds.Y + v * u;
+        using var pen = new Pen(Color.White, Math.Max(1, 1.5f * u)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+        g.DrawLine(pen, X(6), Y(7.5f), X(18), Y(7.5f));               // lid
+        g.DrawLine(pen, X(10), Y(7.5f), X(10.5f), Y(5.5f));           // handle
+        g.DrawLine(pen, X(10.5f), Y(5.5f), X(13.5f), Y(5.5f));
+        g.DrawLine(pen, X(13.5f), Y(5.5f), X(14), Y(7.5f));
+        g.DrawLines(pen, [new PointF(X(7.5f), Y(7.5f)), new PointF(X(8.5f), Y(18.5f)), new PointF(X(15.5f), Y(18.5f)), new PointF(X(16.5f), Y(7.5f))]); // bin
+        g.DrawLine(pen, X(10.5f), Y(10.5f), X(10.75f), Y(16));       // ribs
+        g.DrawLine(pen, X(13.5f), Y(10.5f), X(13.25f), Y(16));
     }
 
     private void DrawCountdown(Graphics g, float scale)

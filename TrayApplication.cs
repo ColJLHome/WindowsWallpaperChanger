@@ -107,6 +107,7 @@ internal sealed class TrayApplication : ApplicationContext
             };
             window.VisibleChanged += (_, _) => UpdatePriority();
             window.MonitorsRearranged += arrangement.Save;
+            window.WallpaperDeleteRequested += async item => await DeleteFromSettingsAsync(item);
             window.Resize += (_, _) => UpdatePriority();
         }
         BackgroundPriority.Update(settingsVisible: true);
@@ -161,25 +162,49 @@ internal sealed class TrayApplication : ApplicationContext
                 .Where(image => !string.IsNullOrWhiteSpace(image.Path)).ToArray();
             using var dialog = new CurrentWallpapersForm(shown, normalIcon);
             dialog.ShowDialog();
-            if (dialog.DeletedPaths.Count == 0) return;
-            deletedImages.UnionWith(dialog.DeletedPaths);
-            scanner.RequestRefresh();
-            nextScan = DateTime.MinValue;
-            // Query Windows again: another app may have changed a wallpaper while
-            // the chooser was open. Keep every unaffected monitor unchanged.
-            monitors = desktop.Monitors();
-            var affected = monitors.Where(monitor => dialog.DeletedPaths.Contains(staging.OriginalPath(desktop.Get(monitor.Id), monitor.Id)))
-                .Select(monitor => monitor.Id).ToHashSet();
-            if (affected.Count > 0) await RotateAsync(desktop, monitors, affected);
-            if (exiting) return;
-            RefreshNowShowing(desktop, monitors);
-            window?.UpdateStatus(Status, folders);
+            await AfterDeletedAsync(desktop, dialog.DeletedPaths);
         }
         catch (Exception ex)
         {
             MessageBox.Show("Could not manage current wallpapers:\n\n" + ex.Message, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally { choosingWallpaper = false; UpdatePriority(); }
+    }
+
+    private async Task DeleteFromSettingsAsync(NowShowingItem item)
+    {
+        if (choosingWallpaper || window == null) return;
+        choosingWallpaper = true;
+        UpdatePriority();
+        try
+        {
+            if (!CurrentWallpapersForm.ConfirmAndDelete(window, $"{item.Monitor} ({item.Resolution.Width} × {item.Resolution.Height})", item.Path)) return;
+            using var desktop = new DesktopWallpaper();
+            await AfterDeletedAsync(desktop, new HashSet<string>([item.Path], StringComparer.OrdinalIgnoreCase));
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(window, "Could not manage current wallpapers:\n\n" + ex.Message, "WallpaperChanger", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally { choosingWallpaper = false; UpdatePriority(); }
+    }
+
+    // Stops deleted files being chosen again and replaces them on any monitor still showing them.
+    private async Task AfterDeletedAsync(DesktopWallpaper desktop, IReadOnlySet<string> deleted)
+    {
+        if (deleted.Count == 0) return;
+        deletedImages.UnionWith(deleted);
+        scanner.RequestRefresh();
+        nextScan = DateTime.MinValue;
+        // Query Windows again: another app may have changed a wallpaper while
+        // the prompt was open. Keep every unaffected monitor unchanged.
+        var monitors = desktop.Monitors();
+        var affected = monitors.Where(monitor => deleted.Contains(staging.OriginalPath(desktop.Get(monitor.Id), monitor.Id)))
+            .Select(monitor => monitor.Id).ToHashSet();
+        if (affected.Count > 0) await RotateAsync(desktop, monitors, affected);
+        if (exiting) return;
+        RefreshNowShowing(desktop, monitors);
+        window?.UpdateStatus(Status, folders);
     }
 
     private void ApplySettings(Settings updated)

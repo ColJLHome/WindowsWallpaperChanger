@@ -670,6 +670,14 @@ internal static class SelfTests
                 Mouse("OnMouseDown", MouseButtons.Left, 5, 5);
                 Mouse("OnMouseUp", MouseButtons.Left, 6, 5);
                 Check(rearranged == null, "Clicking a thumbnail without dragging leaves the order alone");
+                NowShowingItem? deleteRequested = null;
+                form.WallpaperDeleteRequested += item => deleteRequested = item;
+                var bin = Point.Round(panel.DeleteButtonBounds(1).Location + new SizeF(panel.DeleteButtonBounds(1).Size) * 0.5f);
+                Mouse("OnMouseMove", MouseButtons.None, bin.X, bin.Y);
+                Mouse("OnMouseDown", MouseButtons.Left, bin.X, bin.Y);
+                Mouse("OnMouseUp", MouseButtons.Left, bin.X, bin.Y);
+                Check(deleteRequested == panel.Items[1] && rearranged == null,
+                    "Clicking a thumbnail's delete button asks to delete that wallpaper without rearranging");
             }
             using var preview = new Bitmap(form.Width, form.Height);
             form.DrawToBitmap(preview, new Rectangle(0, 0, form.Width, form.Height));

@@ -380,6 +380,13 @@ internal sealed class SettingsForm : Form
         remove => nowShowing.Rearranged -= value;
     }
 
+    // Raised when the delete button on a current wallpaper's thumbnail is clicked.
+    public event Action<NowShowingItem>? WallpaperDeleteRequested
+    {
+        add => nowShowing.DeleteRequested += value;
+        remove => nowShowing.DeleteRequested -= value;
+    }
+
     public async void ShowWallpapers(IReadOnlyList<NowShowingItem> shown)
     {
         if (IsDisposed || shown.SequenceEqual(nowShowing.Items)) return;
