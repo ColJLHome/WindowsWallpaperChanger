@@ -14,6 +14,11 @@ internal static class Program
             SelfTests.Run();
             return;
         }
+        if (args.Length == 2 && args[0] == "--screenshots")
+        {
+            DocScreenshots.Run(Path.GetFullPath(args[1]));
+            return;
+        }
         if (args.Length == 3 && args[0] == "--diagnose-folder")
         {
             var settings = Settings.Load();

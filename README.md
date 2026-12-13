@@ -2,58 +2,123 @@
 
 # WallpaperChanger
 
-A native Windows tray app that rotates a different wallpaper on each active monitor, using images from local folders and UNC network shares.
+A native Windows tray app that rotates a different wallpaper on each monitor, using images from local folders and network shares. It stays out of the way: it pauses for fullscreen games, waits until you stop typing, and runs at Windows' lowest process priority in the background.
 
-## Run
+![Settings window showing the current wallpaper on three monitors and the File locations tab](docs/screenshots/settings-file-locations.png)
 
-Requires Windows 10/11 (or Windows Server with a desktop session) and the .NET 10 Desktop Runtime. To build from source, install the .NET 10 SDK:
+## Install
+
+1. Download **WallpaperChanger.exe** from the [latest release](https://github.com/ColJLHome/WindowsWallpaperChanger/releases/latest). It is a single self-contained file, so you don't need to install .NET.
+2. Move it somewhere permanent, for example a `WallpaperChanger` folder in your Documents or `%LOCALAPPDATA%\Programs`. If you turn on **Run at login**, Windows starts the app from this location.
+3. Double-click it. The app isn't code-signed, so Windows SmartScreen may say *Windows protected your PC*. Click **More info**, then **Run anyway**.
+4. Settings opens on **File locations**. Click **Add folder…**, choose a folder of images, and click **Save settings**.
+5. To start the app automatically, open the **System tray** tab and click **Run at login: Off** so it changes to **On**.
+
+Requires Windows 10 or 11 (64-bit). No administrator access is needed.
+
+### Update
+
+Exit the app (right-click the tray icon, then **Exit**), replace `WallpaperChanger.exe` with the new download, and run it again. Your settings are kept.
+
+### Uninstall
+
+1. On the **System tray** tab, set **Run at login** to **Off**.
+2. Right-click the tray icon and choose **Exit**.
+3. Delete `WallpaperChanger.exe`, and delete the `%LOCALAPPDATA%\WallpaperChanger` folder to remove your settings and image catalog.
+
+## Using the app
+
+### Tray icon
+
+Single-click the painting-in-a-frame tray icon to change wallpapers, or double-click it to open settings. The right-click menu offers **Open settings**, **Change wallpapers now**, **Delete current wallpaper…** and **Exit**. Closing the settings window keeps the app running. Windows may put the icon in the tray overflow menu.
+
+### File locations
+
+Click **Add folder…** to pick a folder from a tree of your drives, Pictures, Desktop and network shares already in use, or type a local path or UNC share such as `\\nas\photos` and press Enter. JPG, JPEG, PNG and BMP images are supported, and **Include subfolders** controls whether subfolders are searched.
+
+Each folder has a tickbox. Untick it to stop using its images without removing it from the list, and tick it again to bring them back. This takes effect immediately, without **Save settings**, and leaves the current wallpapers in place until the next change.
+
+Folders load in the background, so a slow share never freezes the window. A slow scan shows as **Scanning**. If a folder can't be read, or some of its subfolders have errors, the tray icon turns into an amber circle. Select a folder and click **Folder details…** (or double-click its row) to see a diagnostic report, including the exact paths and Windows error codes for any failures. **Copy details** copies it for troubleshooting.
+
+Network locations use your signed-in Windows credentials, so set up share access in Windows first. Images on network shares are copied to a local staging folder before they are applied. If a share times out, that monitor keeps its current wallpaper.
+
+### Image size
+
+![Image size tab](docs/screenshots/settings-image-size.png)
+
+Set a minimum **Width (%)** and **Height (%)** relative to the monitor that receives the image. For example, `50` for both on a 3840 × 2160 screen requires at least 1920 × 1080 pixels, and `100` requires the full resolution. An image larger than the monitor is measured after it is scaled down to fit, so a 6000 × 4000 photo on a 16:9 4K screen counts as 3240 × 2160 (84% of the width). Images are never enlarged for this check. Set a value to `0` to remove that limit. Smaller images are skipped, not deleted or moved.
+
+### Rotation
+
+![Rotation tab](docs/screenshots/settings-rotation.png)
+
+Choose how often the wallpapers change, in seconds (minimum 10).
+
+**Wait until there has been no keyboard or mouse input for … seconds** is on by default, with a 30-second wait. When a change is due, the app holds it until you have stopped typing and moving the mouse for that long. Untick it to change on schedule regardless of input, or type a different number of seconds. **Change now** and the tray icon's change action always happen straight away.
+
+### Fullscreen apps and games
+
+A monitor covered by a fullscreen or borderless fullscreen window keeps its current wallpaper, including when you use **Change wallpapers now**. Other monitors keep rotating and avoid reusing the paused monitors' images. Detection covers every visible window on the current virtual desktop, so a game on another monitor is protected even when it doesn't have keyboard focus. Ordinary maximised windows don't pause rotation, and click-through overlays such as cursor highlights and game HUDs are ignored. While a fullscreen app covers a monitor, uncovered monitors rotate on schedule without waiting for idle input.
+
+This reduces interference but can't guarantee stutter-free games, because Windows itself renders the wallpaper.
+
+### System tray
+
+![System tray tab](docs/screenshots/settings-system-tray.png)
+
+Assign **Change wallpapers**, **Open settings** or **Do nothing** to a single-click and a double-click on the tray icon. Tick **Minimize to system tray** to make the Minimize button hide the window from the taskbar. **Run at login** starts the app automatically for your Windows account and takes effect immediately. If you move the exe, turn it on again.
+
+### Accent colour
+
+![Accent colour tab](docs/screenshots/settings-accent-colour.png)
+
+If Windows picks its accent colour from your wallpaper, each new colour makes Windows redraw every open window, which costs more CPU than the wallpaper change itself. Choose whether the accent follows every wallpaper, changes at most once an hour, or stays fixed.
+
+### Delete current wallpaper
+
+Right-click the tray icon and choose **Delete current wallpaper…** to see the images on each monitor with a preview and full path. **Delete file…** sends the original to the Recycle Bin where Windows supports it, after you confirm. Rotation pauses while this window is open, and afterwards the app replaces the deleted images on the affected monitors.
+
+### Rearrange monitors
+
+The thumbnails at the top of the settings window show the current wallpaper on each monitor. Drag them to match how your monitors are physically arranged.
+
+## How it behaves
+
+- Wallpapers are never duplicated across monitors. If there aren't enough qualifying images for every monitor, the current wallpapers stay in place and settings explains why.
+- In the background, the app runs at **Idle** priority, Windows' lowest. Opening settings restores normal priority.
+- Monitors are rediscovered at every change, and connecting a monitor or changing its resolution triggers a rescan.
+- Only one copy runs per Windows session.
+- Settings are saved in `%LOCALAPPDATA%\WallpaperChanger\settings.json`. A SQLite catalog (`images.db`) in the same folder remembers image sizes so rescans are quick. Images that disappear are kept in the catalog for the number of days set by **Keep missing images**, so a briefly unavailable share doesn't lose its history. Cleanup only removes catalog entries, never your files.
+- The app uses the Windows [IDesktopWallpaper API](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-idesktopwallpaper). Run at login uses your account's [Run registry key](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys).
+
+### Folder diagnostics from the command line
+
+To capture a diagnostic report without changing settings or wallpapers:
+
+```powershell
+WallpaperChanger.exe --diagnose-folder "\\nas\photos" "$env:TEMP\wallpaper-diagnostics.txt"
+```
+
+This runs separately from the tray app, records up to five seconds of scan progress, and exits.
+
+## Build from source
+
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download), then:
 
 ```powershell
 dotnet build -c Release
 dotnet run -c Release
 ```
 
-The first launch opens settings on **File locations**. Click **Add folder…** to pick a folder from a tree of your drives, Pictures, Desktop and network shares already in use, or type a local path or UNC share such as `\\nas\photos` into its address box and press Enter. Folders load in the background, so a slow share never freezes the window. Choose whether to include subfolders there. Each folder has a tickbox: untick it to stop using its images without removing it from the list, and tick it again to bring them back. Ticking or unticking a saved folder takes effect immediately, without **Save settings**, and leaves the current wallpapers in place until the next change. Set the rotation interval on **Image size**, then click **Save settings** to save all tabs and start a fresh rotation. JPG, JPEG, PNG, and BMP images are supported.
-
-Single-click the painting-in-a-frame tray icon to change wallpapers, or double-click it to open settings. On the **System tray** tab, assign **Change wallpapers**, **Open settings**, or **Do nothing** to either gesture. Tick **Minimize to system tray** and save to make the Minimize button hide the settings window from the taskbar. The right-click menu offers **Open settings**, **Change wallpapers now**, and **Exit**. Closing settings keeps the app running. Windows may place the icon in the tray overflow menu.
-
-Right-click the tray icon and choose **Delete current wallpaper…** to see the wallpapers Windows currently reports for your monitors. Select a monitor to see its image preview and full source path, then click **Delete file…** and confirm. This deletes the original file, using the Windows Recycle Bin where supported; Windows may ask about permanent deletion on network shares or other locations that cannot recycle files. Cancel either confirmation to keep the file. Unreadable previews disable deletion. Rotation pauses while this window is open so you can check the image. After closing it, the app tries to replace deleted images on the affected monitors, preserving other monitors and fullscreen pauses. If no qualifying replacement is available, the existing desktop image remains until a later successful rotation. Deleted paths are excluded from rotation for the rest of the session, including stale background scan results.
-
-While settings are hidden or minimised and the wallpaper deletion window is closed, the process runs at **Idle**, Windows' lowest process priority. Opening settings or the deletion window restores **Normal** priority. This also lowers the CPU priority of background folder scans.
-
-When an automatic wallpaper change is due and no monitor is covered by a fullscreen app, it waits for 30 seconds without keyboard or mouse input. While a fullscreen app covers a monitor, uncovered monitors rotate on schedule even during keyboard or mouse activity. The next interval starts after the rotation runs. **Change wallpapers now** skips the input wait and still respects fullscreen protection.
-
-The app copies images from UNC shares and mapped network drives into a local staging folder before applying them. If a share times out or a copy fails, that monitor keeps its current wallpaper. Copies in use are retained and old unused copies are cleaned up during later rotations.
-
-At each rotation, monitors covered by visible fullscreen or borderless fullscreen windows keep their current wallpaper, including when using **Change wallpapers now**. Other monitors continue rotating and avoid reusing the paused monitors' images. Detection checks all visible, non-minimised windows on the current virtual desktop, so a game on another monitor is protected even when it does not have keyboard focus. A window spanning several monitors protects each monitor it fully covers. Ordinary maximised windows that leave room for the taskbar do not pause rotation. Rotation resumes at the next scheduled change after the fullscreen window closes or minimises. This reduces interference but cannot guarantee stutter-free games: Windows itself performs wallpaper rendering and Idle priority does not eliminate disk or GPU activity.
-
-Under **Image size**, set **Width (%)** and **Height (%)**, then click **Save settings** to rescan and apply the filter. Each percentage is relative to the resolution of the monitor receiving the image: `50` for both dimensions on a 3840 × 2160 screen requires at least 1920 × 1080 pixels; `100` requires the full monitor resolution. An image larger than the monitor is measured after it is scaled down to fit, so a 6000 × 4000 photo on a 16:9 4K screen counts as 3240 × 2160 (84% of the width). Images are never enlarged for this check. An image must meet both limits for its assigned monitor, including exact matches. Set either percentage to `0` to disable that dimension's limit; the maximum is `100`. These settings replace the earlier pixel thresholds; enter your desired percentages when updating from that version. Smaller images are excluded from rotation without deleting or moving the original files. The folder list counts images qualifying for at least one active monitor and reports images below the minimum size or unreadable; hover over a row to see its full details. If no distinct qualifying image can be assigned to every monitor, existing wallpapers stay in place. Connecting a monitor or changing its resolution triggers a rescan.
-
-The icon becomes an amber circle if a selected folder cannot be read or some of its subfolders have errors. A slow scan is shown as **Scanning**, rather than reported as unavailable after five seconds. Scans continue in the background and publish partial results; progress is checked every five seconds without delaying scheduled changes or **Change wallpapers now**, while completed locations are rescanned every 30 seconds. Rotation starts as soon as a progress check finds enough distinct qualifying images for all rotating monitors, then follows the configured interval while scanning continues. Available images continue to rotate, including images found in a partially readable folder. Empty but accessible folders are not connection failures. At most one scan runs per location, even if a network request stalls.
-
-Select a folder and click **Folder details…** (or double-click its row) to see its latest diagnostic snapshot. Details include the process account and elevation, mapped-drive/UNC path, root access, elapsed time, folders and images checked, current operation, and up to 20 exact error paths with Windows/HRESULT codes. **Copy details** copies the report for troubleshooting. A mapped drive available in Explorer may be absent from an elevated app's session; the diagnostic report shows what this app can see.
-
-For a read-only diagnostic snapshot without changing settings or wallpapers, run `WallpaperChanger.exe --diagnose-folder "Z:\lt" "C:\path\to\report.txt"`. This separate diagnostic process captures up to five seconds of scan progress and exits; the tray app's scan runs independently.
-
-Wallpapers are chosen without duplicates across monitors. If there are fewer distinct image paths than active monitors, existing wallpapers stay in place and settings explains the shortage. Duplicated image content under different filenames is treated as separate images. Unreadable or invalid image files produce a status message. Monitor connections are rediscovered on every rotation. The app uses the Windows [IDesktopWallpaper API](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-idesktopwallpaper).
-
-Settings are saved atomically in `%LOCALAPPDATA%\WallpaperChanger\settings.json`. Network locations use your signed-in Windows credentials; configure share access in Windows first. The app runs without administrator privileges and allows one instance per session.
-
-The SQLite catalog at `%LOCALAPPDATA%\WallpaperChanger\images.db` stores image paths and dimensions by configured location. The app uses saved entries during background scans and reuses dimensions when a file's size and modification time match. A scan archives missing images from folders it could verify, and archived images are excluded from rotation. If an image returns, the app restores its entry. Set **Keep missing images** in settings to choose how many days an archive entry is kept before removal. The default is seven days, measured from when the image was first marked missing. Cleanup only removes catalog entries.
-
-This is a background app in your signed-in desktop session. Windows services run outside the interactive desktop and cannot provide its tray UI. On **System tray**, click **Run at login: Off** to enable automatic startup for your Windows account. The button changes to **Run at login: On**. Click it again to disable startup. This takes effect immediately, independently of **Save settings**, and requires no administrator access. The app registers its current executable under the current user's [Windows Run key](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys). Keep the app at that location, or enable startup again after moving it. Startup remains off until you enable it. Shortcuts you created manually in the Startup folder must be removed separately.
-
-## Publish a standalone executable
+To build the single-file executable that is attached to releases:
 
 ```powershell
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
+dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -o publish
 ```
 
-Run `publish\WallpaperChanger.exe`. This bundles the runtime.
+The result is `publish\WallpaperChanger.exe`.
 
-Click-through layered overlays, such as cursor highlights and game HUDs, are excluded from fullscreen detection even when their window spans the whole desktop. The underlying fullscreen game still pauses its own monitor.
-
-## Verify
+### Tests
 
 ```powershell
 dotnet build -c Release
@@ -62,6 +127,12 @@ if ($test.ExitCode -ne 0) { throw 'Self-test failed' }
 Get-Content "$env:TEMP\WallpaperChanger-self-test.txt"
 ```
 
-The self-test checks folder scanning, missing locations, unique image selection, read-only COM monitor enumeration, icon creation, and settings-window rendering. Monitor enumeration errors fail the test. It does not change the desktop wallpaper or saved settings. Its window preview is saved to `%TEMP%\WallpaperChanger-settings.png`.
+The self-test covers folder scanning, image selection, monitor enumeration and settings-window rendering. It doesn't change your wallpaper or saved settings. Real wallpaper changes and network disconnects still need a manual check.
 
-Manual acceptance: add enough real images for all monitors, save, confirm distinct wallpapers, shorten the interval, disconnect a configured share and confirm the amber icon, then reconnect and confirm recovery. Actual wallpaper changes and network disconnect/reconnect require this manual check.
+### Screenshots
+
+The README screenshots use made-up folders and generated images. To regenerate them:
+
+```powershell
+Start-Process .\bin\Release\net10.0-windows\WallpaperChanger.exe -ArgumentList '--screenshots','docs\screenshots' -Wait
+```
