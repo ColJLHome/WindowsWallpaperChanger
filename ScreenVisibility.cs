@@ -9,6 +9,8 @@ internal sealed class ScreenVisibility : NativeWindow, IDisposable
 {
     private static readonly Guid ConsoleDisplayState = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
     private readonly IntPtr notification;
+    private readonly bool sessionNotifications;
+    public event Action? Changed;
     private bool displayOff;
     internal bool DisplayStateKnown { get; private set; }
 
@@ -18,6 +20,7 @@ internal sealed class ScreenVisibility : NativeWindow, IDisposable
         // Windows sends the current state straight away, then every change.
         var setting = ConsoleDisplayState;
         notification = RegisterPowerSettingNotification(Handle, ref setting, 0);
+        sessionNotifications = WTSRegisterSessionNotification(Handle, 0);
     }
 
     // Returns why the desktop cannot be seen, or null when it can.
@@ -57,13 +60,16 @@ internal sealed class ScreenVisibility : NativeWindow, IDisposable
             // POWERBROADCAST_SETTING: Guid, DataLength, then the state. 0 means off; 2 is dimmed but visible.
             displayOff = Marshal.ReadInt32(m.LParam, 20) == 0;
             DisplayStateKnown = true;
+            Changed?.Invoke();
         }
+        if (m.Msg == 0x02B1) Changed?.Invoke(); // WM_WTSSESSION_CHANGE
         base.WndProc(ref m);
     }
 
     public void Dispose()
     {
         if (notification != IntPtr.Zero) UnregisterPowerSettingNotification(notification);
+        if (sessionNotifications) WTSUnRegisterSessionNotification(Handle);
         DestroyHandle();
     }
 
@@ -77,4 +83,8 @@ internal sealed class ScreenVisibility : NativeWindow, IDisposable
     private static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr memory);
+    [DllImport("wtsapi32.dll")]
+    private static extern bool WTSRegisterSessionNotification(IntPtr window, int flags);
+    [DllImport("wtsapi32.dll")]
+    private static extern bool WTSUnRegisterSessionNotification(IntPtr window);
 }

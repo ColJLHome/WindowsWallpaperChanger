@@ -20,6 +20,7 @@ internal sealed class SettingsForm : Form
     private readonly NumericUpDown minimumHeight = new() { Name = "MinimumHeightPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
     private readonly NumericUpDown retentionDays = new() { Name = "MissingImageRetentionDays", AccessibleName = "Days to keep missing images in the catalog", Minimum = 1, Maximum = Settings.MaximumArchiveDays, Width = 110, ThousandsSeparator = true };
     private readonly CheckBox recursive = new() { Text = "Include subfolders", AutoSize = true };
+    private readonly CheckBox skipThumbnails = new() { Text = "Skip .imageviewer-thumbnails folders", AutoSize = true, Name = nameof(Settings.SkipThumbnailFolders) };
     private readonly CheckBox waitForIdle = new() { Name = nameof(Settings.WaitForIdleInput), AutoSize = true };
     private readonly NumericUpDown idleSeconds = new()
     {
@@ -70,6 +71,7 @@ internal sealed class SettingsForm : Form
         Controls.Add(layout);
 
         nowShowing.Dock = DockStyle.Fill;
+        Resize += (_, _) => nowShowing.UpdateClock();
         nowShowing.Margin = new Padding(0, 0, 0, 10);
         nowShowing.AutoSize = true;
         SettingsAppearance.AddRow(layout, nowShowing);
@@ -131,8 +133,14 @@ internal sealed class SettingsForm : Form
         folderList.DoubleClick += (_, _) => ShowFolderDetails();
         SettingsAppearance.AddRow(collection, folderButtons);
         recursive.Checked = settings.IncludeSubfolders;
-        recursive.Margin = new Padding(0, 12, 0, 0);
-        SettingsAppearance.AddRow(collection, recursive);
+        var subfolders = SettingsAppearance.Flow();
+        subfolders.Margin = new Padding(0, 12, 0, 0);
+        skipThumbnails.Checked = settings.SkipThumbnailFolders;
+        skipThumbnails.Enabled = recursive.Checked;
+        recursive.CheckedChanged += (_, _) => skipThumbnails.Enabled = recursive.Checked;
+        subfolders.Controls.Add(recursive);
+        subfolders.Controls.Add(skipThumbnails);
+        SettingsAppearance.AddRow(collection, subfolders);
         var retention = SettingsAppearance.Flow();
         retention.Margin = new Padding(0, 12, 0, 0);
         retention.Controls.Add(new Label { Text = "Keep missing images for", AutoSize = true, Margin = new Padding(0, 3, 8, 0) });
@@ -396,11 +404,12 @@ internal sealed class SettingsForm : Form
         for (var i = 0; i < shown.Count; i++)
         {
             var item = shown[i];
+            if (nowShowing.HasImage(item)) continue;
             Bitmap? image = null;
             Color? tint = null;
             try
             {
-                image = await Task.Run(() => CurrentWallpapersForm.LoadThumbnail(item.LocalPreview ?? item.Path));
+                image = await Task.Run(() => CurrentWallpapersForm.LoadThumbnail(item.LocalPreview ?? item.Path, 400, 240));
                 if (i == 0) tint = await Task.Run(() => SettingsAppearance.DominantColour(image));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or OutOfMemoryException or ExternalException) { }
@@ -489,6 +498,7 @@ internal sealed class SettingsForm : Form
     {
         try
         {
+            status.Text = "Settings saved. Checking folders…";
             save(new Settings
             {
                 Folders = folderList.Items.Cast<ListViewItem>().Select(item => item.Text).ToList(),
@@ -497,6 +507,7 @@ internal sealed class SettingsForm : Form
                 WaitForIdleInput = waitForIdle.Checked,
                 IdleSeconds = (int)idleSeconds.Value,
                 IncludeSubfolders = recursive.Checked,
+                SkipThumbnailFolders = skipThumbnails.Checked,
                 MinimumWidthPercent = (int)minimumWidth.Value,
                 MinimumHeightPercent = (int)minimumHeight.Value,
                 MissingImageRetentionDays = (int)retentionDays.Value,
@@ -506,9 +517,12 @@ internal sealed class SettingsForm : Form
                 AccentColour = ((AccentOption)accentColour.SelectedItem!).Mode
             });
             minimizeToTrayEnabled = minimizeToTray.Checked;
-            status.Text = "Settings saved. Checking folders…";
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not save settings", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex)
+        {
+            status.Text = "Could not save settings.";
+            MessageBox.Show(this, ex.Message, "Could not save settings", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     public void UpdateStatus(string text, FolderResult[] folders)

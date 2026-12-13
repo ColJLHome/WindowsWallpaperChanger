@@ -34,6 +34,7 @@ internal sealed class Settings
     public bool WaitForIdleInput { get; set; } = true;
     public int IdleSeconds { get; set; } = InputIdle.DefaultSeconds;
     public bool IncludeSubfolders { get; set; } = true;
+    public bool SkipThumbnailFolders { get; set; } = true;
     public const int MaximumSizePercent = 100;
     public int MinimumWidthPercent { get; set; }
     public int MinimumHeightPercent { get; set; }

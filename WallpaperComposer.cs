@@ -17,6 +17,12 @@ internal sealed record CompositePart(WallpaperMonitor Monitor, string Source, st
 
 internal sealed record CompositeCrop(string CompositePath, Rectangle Area);
 
+internal sealed class WallpaperDecodeException(string source, Exception cause)
+    : IOException($"Could not decode {Path.GetFileName(source)}.", cause)
+{
+    public string SourcePath { get; } = source;
+}
+
 // Windows recalculates the automatic accent colour and re-themes every window
 // after each SetWallpaper call. Rendering all monitors into one spanned image
 // replaces one call per monitor with a single call per rotation.
@@ -28,7 +34,7 @@ internal static class WallpaperComposer
     public static Rectangle VirtualBounds(IEnumerable<WallpaperMonitor> monitors) =>
         monitors.Select(monitor => monitor.Bounds).Aggregate(Rectangle.Union);
 
-    public static void Render(string path, IReadOnlyList<CompositePart> parts, WallpaperFit fit, Color background)
+    public static void Render(string path, IReadOnlyList<CompositePart> parts, WallpaperFit fit, Color background, CancellationToken cancellation)
     {
         var bounds = VirtualBounds(parts.Select(part => part.Monitor));
         using var composite = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
@@ -37,23 +43,54 @@ internal static class WallpaperComposer
             graphics.Clear(background);
             foreach (var part in parts)
             {
+                cancellation.ThrowIfCancellationRequested();
                 var area = part.Monitor.Bounds;
                 area.Offset(-bounds.X, -bounds.Y);
                 graphics.SetClip(area);
                 if (part.Crop is { } crop) DrawCrop(graphics, crop, area);
-                else if (part.Image is { } image) DrawImage(graphics, image, area, fit);
-                else if (!part.Kept) throw new InvalidDataException("No image data for " + part.Source);
+                else
+                {
+                    var source = part.ReadFrom ?? part.Source;
+                    if (part.Kept && string.IsNullOrEmpty(source)) continue;
+                    try
+                    {
+                        using Stream stream = part.Image == null ? File.OpenRead(source) : new MemoryStream(part.Image, writable: false);
+                        DrawImage(graphics, stream, area, fit);
+                    }
+                    catch (Exception ex) when (part.Kept && ex is IOException or UnauthorizedAccessException) { }
+                    catch (Exception ex) when (!part.Kept && ex is ArgumentException or OutOfMemoryException)
+                    {
+                        throw new WallpaperDecodeException(part.Source, ex);
+                    }
+                }
             }
         }
+        cancellation.ThrowIfCancellationRequested();
         Save(composite, path);
     }
 
     // Re-encodes one image as JPEG at its own size. Windows still applies the fit.
     // Transparent areas show the desktop background colour, as they would on screen.
-    public static void Transcode(byte[] data, string path, Color background)
+    public static void Transcode(Stream stream, string path, Color background, CancellationToken cancellation)
     {
-        using var stream = new MemoryStream(data, writable: false);
+        var plainRgb = PngHeader.IsPlainRgb(stream);
         using var image = Image.FromStream(stream, false, false);
+        cancellation.ThrowIfCancellationRequested();
+        if (plainRgb && image is Bitmap bitmap && bitmap.PixelFormat == PixelFormat.Format24bppRgb
+            && !bitmap.PropertyIdList.Contains(0x0112))
+        {
+            // Wrap the decoded pixels without drawing a second full-size bitmap.
+            // Saving the source directly can carry its private metadata into the JPEG.
+            var bits = bitmap.LockBits(new Rectangle(Point.Empty, bitmap.Size), ImageLockMode.ReadOnly, bitmap.PixelFormat);
+            try
+            {
+                cancellation.ThrowIfCancellationRequested();
+                using var pixels = new Bitmap(bitmap.Width, bitmap.Height, bits.Stride, bits.PixelFormat, bits.Scan0);
+                Save(pixels, path);
+            }
+            finally { bitmap.UnlockBits(bits); }
+            return;
+        }
         ApplyOrientation(image);
         using var opaque = new Bitmap(image.Width, image.Height, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(opaque))
@@ -61,6 +98,7 @@ internal static class WallpaperComposer
             graphics.Clear(background);
             Draw(graphics, image, new Rectangle(Point.Empty, image.Size), new Rectangle(Point.Empty, image.Size));
         }
+        cancellation.ThrowIfCancellationRequested();
         Save(opaque, path);
     }
 
@@ -78,9 +116,9 @@ internal static class WallpaperComposer
         Draw(graphics, image, area, crop.Area);
     }
 
-    private static void DrawImage(Graphics graphics, byte[] data, Rectangle area, WallpaperFit fit)
+    private static void DrawImage(Graphics graphics, Stream stream, Rectangle area, WallpaperFit fit)
     {
-        using var stream = new MemoryStream(data, writable: false);
+        var plainRgb = PngHeader.IsPlainRgb(stream);
         using var image = Image.FromStream(stream, false, false);
         ApplyOrientation(image);
         var size = image.Size;
@@ -99,6 +137,12 @@ internal static class WallpaperComposer
             _ => Math.Max((double)area.Width / size.Width, (double)area.Height / size.Height),
         };
         var target = fit == WallpaperFit.Stretch ? area : CenteredRectangle(area, size.Width * scale, size.Height * scale);
+        if (plainRgb && target.Size == size && image.PixelFormat == PixelFormat.Format24bppRgb)
+        {
+            graphics.CompositingMode = CompositingMode.SourceCopy;
+            graphics.DrawImageUnscaled(image, target.Location);
+            return;
+        }
         Draw(graphics, image, target, new Rectangle(Point.Empty, size));
     }
 

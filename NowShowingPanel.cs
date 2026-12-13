@@ -44,7 +44,7 @@ internal sealed class NowShowingPanel : Control
         AccessibleRole = AccessibleRole.Graphic;
         AccessibleName = "Current wallpapers";
         nameFont = new Font("Segoe UI Semibold", 10f);
-        clock.Tick += (_, _) => Invalidate();
+        clock.Tick += (_, _) => Invalidate(CountdownBounds());
     }
 
     public override Size GetPreferredSize(Size proposedSize)
@@ -54,14 +54,35 @@ internal sealed class NowShowingPanel : Control
         return new Size(proposedSize.Width, (int)Math.Ceiling((ThumbHeight + 8 + 12 + BarHeight) * scale) + lines);
     }
 
-    protected override void OnVisibleChanged(EventArgs e) { clock.Enabled = Visible; base.OnVisibleChanged(e); }
+    private Rectangle CountdownBounds()
+    {
+        var height = (int)Math.Ceiling(BarHeight * SettingsAppearance.Scale(this)) + 2;
+        return new(0, Height - height, Width, height);
+    }
+
+    public void UpdateClock() => clock.Enabled = Visible && FindForm()?.WindowState != FormWindowState.Minimized;
+
+    protected override void OnVisibleChanged(EventArgs e) { UpdateClock(); base.OnVisibleChanged(e); }
+
+    public bool HasImage(NowShowingItem item)
+    {
+        var index = items.IndexOf(item);
+        return index >= 0 && images[index] != null;
+    }
 
     public void SetItems(IEnumerable<NowShowingItem> shown)
     {
         EndDrag();
-        foreach (var image in images) image?.Dispose();
+        var retained = items.Zip(images).ToDictionary(pair => pair.First, pair => pair.Second);
         items.Clear(); images.Clear(); failed.Clear();
-        foreach (var item in shown) { items.Add(item); images.Add(null); failed.Add(false); }
+        foreach (var item in shown)
+        {
+            retained.Remove(item, out var image);
+            items.Add(item);
+            images.Add(image);
+            failed.Add(false);
+        }
+        foreach (var image in retained.Values) image?.Dispose();
         hoverIndex = pressedDelete = -1;
         AccessibleDescription = string.Join("; ", items.Select(item => $"{item.Monitor}: {System.IO.Path.GetFileName(item.Path)}"));
         hint.SetToolTip(this, items.Count > 1 ? "Drag the thumbnails to match how your monitors are arranged" : null);
@@ -248,6 +269,11 @@ internal sealed class NowShowingPanel : Control
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         var scale = SettingsAppearance.Scale(this);
+        if (CountdownBounds().Contains(e.ClipRectangle))
+        {
+            DrawCountdown(g, scale);
+            return;
+        }
         var line = TextRenderer.MeasureText("Ag", Font).Height;
         var nameLine = TextRenderer.MeasureText("Ag", nameFont).Height;
         if (items.Count == 0)

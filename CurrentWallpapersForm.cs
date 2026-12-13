@@ -63,12 +63,12 @@ internal sealed class CurrentWallpapersForm : Form
         };
     }
 
-    internal static Bitmap LoadThumbnail(string imagePath)
+    internal static Bitmap LoadThumbnail(string imagePath, int maxWidth = 1000, int maxHeight = 600)
     {
         // Draw a detached, bounded copy so the preview never locks the source file.
         using var stream = File.OpenRead(imagePath);
         using var image = Image.FromStream(stream);
-        var scale = Math.Min(1, Math.Min(1000d / image.Width, 600d / image.Height));
+        var scale = Math.Min(1, Math.Min((double)maxWidth / image.Width, (double)maxHeight / image.Height));
         var thumbnail = new Bitmap(Math.Max(1, (int)(image.Width * scale)), Math.Max(1, (int)(image.Height * scale)));
         try
         {

@@ -10,7 +10,7 @@ internal sealed record FolderResult(string Path, bool Available, string[] Images
 
 // Folders are re-listed after RefreshInterval. Listing a large network folder and
 // saving its catalog costs CPU, so it runs every few minutes rather than
-// continuously. Changing settings or asking for a change refreshes at once.
+// continuously. The tray only polls while a scan is in progress.
 internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>? startScan = null, ImageCatalog? catalog = null, TimeProvider? clock = null,
     TimeSpan? refreshInterval = null)
 {
@@ -18,10 +18,14 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
     private readonly TimeSpan refreshInterval = refreshInterval ?? DefaultRefreshInterval;
     private readonly Func<Func<FolderResult>, Task<FolderResult>> startScan = startScan ?? (scan => Task.Run(scan));
     private readonly TimeProvider clock = clock ?? TimeProvider.System;
-    private sealed record PendingScan(bool Recursive, string FilterKey, FolderScanProgress Progress, Task<FolderResult> Job);
+    private sealed record PendingScan(bool Recursive, string FilterKey, FolderScanProgress Progress, Task<FolderResult> Job,
+        IReadOnlySet<string>? Validation);
     private sealed record CompletedScan(bool Recursive, string FilterKey, FolderResult Result, DateTimeOffset RefreshAfter);
     private readonly Dictionary<string, PendingScan> pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CompletedScan> completed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> failedDecodes = new(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlySet<string> FailedDecodes => failedDecodes;
+    public void ReportDecodeFailure(string path) => failedDecodes.Add(path);
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase) { ".jpg", ".jpeg", ".png", ".bmp" };
 
     public void RequestRefresh()
@@ -30,23 +34,37 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
             completed[path] = completed[path] with { RefreshAfter = DateTimeOffset.MinValue };
     }
 
+    public DateTime NextPollUtc(IReadOnlyList<FolderResult> results)
+    {
+        var next = DateTime.MaxValue;
+        foreach (var folder in results)
+        {
+            var due = folder.IsScanning ? clock.GetUtcNow().UtcDateTime.AddSeconds(5)
+                : completed[folder.Path].RefreshAfter.UtcDateTime;
+            if (due < next) next = due;
+        }
+        return next;
+    }
+
     public async Task<FolderResult[]> ScanAsync(Settings settings, IReadOnlyList<WallpaperMonitor> monitors, bool waitForProgress = true)
     {
-        var configured = settings.EnabledFolders.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var enabled = settings.EnabledFolders;
+        var configured = enabled.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var path in completed.Keys.Where(path => !configured.Contains(path)).ToArray())
             completed.Remove(path);
         foreach (var path in pending.Keys.Where(path => !configured.Contains(path) && pending[path].Job.IsCompleted).ToArray())
             pending.Remove(path);
 
         // Keep at most one outstanding scan per location, even when an SMB call stalls.
-        var filterKey = $"{settings.MinimumWidthPercent}:{settings.MinimumHeightPercent}:" + string.Join(";", monitors.Select(monitor => $"{monitor.Width}x{monitor.Height}"));
-        var jobs = settings.EnabledFolders.Distinct(StringComparer.OrdinalIgnoreCase)
-            .Select(path => ScanWithTimeoutAsync(path, settings.IncludeSubfolders, monitors, settings.MinimumWidthPercent, settings.MinimumHeightPercent, filterKey, waitForProgress)).ToArray();
+        var filterKey = $"{settings.SkipThumbnailFolders}:{settings.MinimumWidthPercent}:{settings.MinimumHeightPercent}:" + string.Join(";", monitors.Select(monitor => $"{monitor.Width}x{monitor.Height}"));
+        var jobs = enabled.Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(path => ScanWithTimeoutAsync(path, settings, monitors, filterKey, waitForProgress)).ToArray();
         return await Task.WhenAll(jobs);
     }
 
-    private async Task<FolderResult> ScanWithTimeoutAsync(string path, bool recursive, IReadOnlyList<WallpaperMonitor> monitors, int widthPercent, int heightPercent, string filterKey, bool waitForProgress)
+    private async Task<FolderResult> ScanWithTimeoutAsync(string path, Settings settings, IReadOnlyList<WallpaperMonitor> monitors, string filterKey, bool waitForProgress)
     {
+        var recursive = settings.IncludeSubfolders;
         completed.TryGetValue(path, out var previous);
         if (previous != null && (previous.Recursive != recursive || previous.FilterKey != filterKey))
         {
@@ -59,7 +77,9 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
             // Keep candidates usable from the instant a refresh is queued. The worker
             // may not have loaded the catalog or reached the folder on the next poll.
             var progress = new FolderScanProgress(path, recursive, previous?.Result);
-            job = new(recursive, filterKey, progress, startScan(() => Scan(path, recursive, monitors, widthPercent, heightPercent, progress, catalog)));
+            var validate = failedDecodes.Count == 0 ? null : new HashSet<string>(failedDecodes, StringComparer.OrdinalIgnoreCase);
+            job = new(recursive, filterKey, progress, startScan(() => Scan(path, recursive, monitors,
+                settings.MinimumWidthPercent, settings.MinimumHeightPercent, progress, catalog, settings.SkipThumbnailFolders, validate)), validate);
             pending[path] = job;
         }
         // The tray polls snapshots without waiting, so slow network reads cannot
@@ -77,15 +97,26 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
         }
         pending.Remove(path);
         if (job.Recursive != recursive || job.FilterKey != filterKey)
-            return await ScanWithTimeoutAsync(path, recursive, monitors, widthPercent, heightPercent, filterKey, waitForProgress);
+            return await ScanWithTimeoutAsync(path, settings, monitors, filterKey, waitForProgress);
         var result = await job.Job;
+        if (job.Validation != null)
+            foreach (var file in job.Validation)
+                if (result.ImageSizes.ContainsKey(file)) failedDecodes.Remove(file);
         completed[path] = new(recursive, filterKey, result, clock.GetUtcNow().Add(refreshInterval));
         return result;
     }
 
-    internal static FolderResult Scan(string path, bool recursive, IReadOnlyList<WallpaperMonitor>? monitors = null, int widthPercent = 0, int heightPercent = 0, FolderScanProgress? progress = null, ImageCatalog? catalog = null)
+    internal static FolderResult Scan(string path, bool recursive, IReadOnlyList<WallpaperMonitor>? monitors = null,
+        int widthPercent = 0, int heightPercent = 0, FolderScanProgress? progress = null, ImageCatalog? catalog = null,
+        bool skipThumbnailFolders = true, IReadOnlySet<string>? validate = null)
     {
         progress ??= new(path, recursive);
+        progress.CollectDiagnostics();
+        var root = Path.TrimEndingDirectorySeparator(path);
+        var relativeStart = Path.EndsInDirectorySeparator(root) ? root.Length - 1 : root.Length;
+        const string thumbnails = ".imageviewer-thumbnails";
+        bool Excluded(string file) => skipThumbnailFolders && file.Length > root.Length
+            && file.AsSpan(relativeStart).Contains(@"\" + thumbnails + @"\", StringComparison.OrdinalIgnoreCase);
         var filterBySize = widthPercent > 0 || heightPercent > 0;
         bool TooSmall(Size size) => filterBySize && (monitors == null ||
             !monitors.Any(monitor => WallpaperSelection.MeetsMinimum(size, monitor, widthPercent, heightPercent)));
@@ -96,7 +127,7 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
         {
             progress.Operation("Load image catalog", path);
             previous = catalog.Load(path);
-            progress.UseCachedImages(previous.Values.Where(image => image.ArchivedAt == null &&
+            progress.UseCachedImages(previous.Values.Where(image => image.ArchivedAt == null && !Excluded(image.Path) && validate?.Contains(image.Path) != true &&
                 (recursive || InRoot(image.Path)) && image.Dimensions is Size size && !TooSmall(size)));
         }
         var directories = new Stack<string>();
@@ -106,14 +137,24 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
             try
             {
                 progress.Operation("List files", directory);
-                using var files = new DirectoryInfo(directory).EnumerateFiles().GetEnumerator();
+                using var files = new DirectoryInfo(directory).EnumerateFileSystemInfos().GetEnumerator();
                 var hasFile = files.MoveNext();
                 progress.FolderRead(directory);
                 while (hasFile)
                 {
                     var entry = files.Current;
                     var file = entry.FullName;
-                    if (Extensions.Contains(entry.Extension))
+                    if (entry is DirectoryInfo child)
+                    {
+                        if (recursive)
+                        {
+                            if ((child.Attributes & FileAttributes.ReparsePoint) != 0
+                                || (skipThumbnailFolders && child.Name.Equals(thumbnails, StringComparison.OrdinalIgnoreCase)))
+                                unverified.Add(file);
+                            else directories.Push(file);
+                        }
+                    }
+                    else if (entry is FileInfo info && Extensions.Contains(entry.Extension))
                     {
                         if (catalog != null || filterBySize)
                         {
@@ -122,9 +163,11 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
                             {
                                 progress.Operation("Read image dimensions", file);
                                 if (catalog != null)
-                                    record = record with { Length = entry.Length, Modified = entry.LastWriteTimeUtc.Ticks };
-                                var size = previous.TryGetValue(file, out var cached) && cached.Dimensions is Size known &&
-                                    cached.Length == record.Length && cached.Modified == record.Modified ? known : ReadDimensions(file);
+                                    record = record with { Length = info.Length, Modified = info.LastWriteTimeUtc.Ticks };
+                                previous.TryGetValue(file, out var cached);
+                                var verify = validate?.Contains(file) == true;
+                                var size = !verify && cached?.Dimensions is Size known &&
+                                    cached.Length == record.Length && cached.Modified == record.Modified ? known : ReadDimensions(file, verify);
                                 record = record with { Dimensions = size };
                                 progress.ImageChecked(file, size, TooSmall(size));
                             }
@@ -146,31 +189,6 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
                 unverified.Add(directory);
                 progress.Error(directory, "List files", ex);
             }
-            if (!recursive) continue;
-            try
-            {
-                progress.Operation("List subfolders", directory);
-                foreach (var child in Directory.EnumerateDirectories(directory))
-                {
-                    try
-                    {
-                        progress.Operation("Read subfolder attributes", child);
-                        if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0) directories.Push(child);
-                        else unverified.Add(child);
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        unverified.Add(child);
-                        progress.Error(child, "Read subfolder attributes", ex);
-                    }
-                    progress.Operation("List subfolders", directory);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-            {
-                unverified.Add(directory);
-                progress.Error(directory, "List subfolders", ex);
-            }
         }
         if (catalog != null)
         {
@@ -181,7 +199,7 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
 
             bool Covered(string file)
             {
-                if (unverified.Contains(path)) return false;
+                if (unverified.Contains(path) || Excluded(file)) return false;
                 if (!recursive && !InRoot(file)) return false;
                 for (var parent = Path.GetDirectoryName(file); parent != null; parent = Path.GetDirectoryName(parent))
                     if (excluded.Contains(parent)) return false;
@@ -190,14 +208,18 @@ internal sealed class FolderScanner(Func<Func<FolderResult>, Task<FolderResult>>
         }
         return progress.Snapshot(false);
 
-        bool InRoot(string file) => string.Equals(Path.GetDirectoryName(file),
-            Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)), StringComparison.OrdinalIgnoreCase);
+        bool InRoot(string file) => string.Equals(Path.GetDirectoryName(file), root, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static Size ReadDimensions(string file)
+    private static Size ReadDimensions(string file, bool verify)
     {
         using var stream = File.OpenRead(file);
-        using var image = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: false);
+        if (!verify && Path.GetExtension(file).Equals(".png", StringComparison.OrdinalIgnoreCase))
+        {
+            if (PngHeader.Dimensions(stream) is Size dimensions) return dimensions;
+            stream.Position = 0;
+        }
+        using var image = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: verify);
         return new(image.Width, image.Height);
     }
 }

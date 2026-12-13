@@ -33,7 +33,8 @@ internal sealed class DesktopWallpaper : IDisposable
     public List<WallpaperMonitor> Monitors()
     {
         var result = new List<WallpaperMonitor>();
-        for (uint i = 0; i < desktop.GetMonitorDevicePathCount(); i++)
+        var count = desktop.GetMonitorDevicePathCount();
+        for (uint i = 0; i < count; i++)
         {
             var id = desktop.GetMonitorDevicePathAt(i);
             var resultCode = desktop.GetMonitorRECT(id, out var rect);

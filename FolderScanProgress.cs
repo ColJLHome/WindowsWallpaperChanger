@@ -19,14 +19,31 @@ internal sealed class FolderScanProgress
     private bool rootAccessible;
     private int foldersChecked, imagesChecked, tooSmall, unreadable, folderErrors;
     private string operation = "Starting scan", currentPath;
+    private string context = "Account and drive information pending.";
+    private FolderResult? candidates;
 
     public FolderScanProgress(string path, bool recursive, FolderResult? previous = null)
     {
         this.path = currentPath = path;
         this.recursive = recursive;
-        if (previous != null)
-            foreach (var image in previous.Images)
-                cached[image] = previous.ImageSizes.TryGetValue(image, out var size) ? size : null;
+        candidates = previous;
+    }
+
+    // Run the potentially blocking drive lookup on the scan worker, never in a UI poll.
+    public void CollectDiagnostics()
+    {
+        Operation("Check drive mapping", path);
+        using var identity = WindowsIdentity.GetCurrent();
+        var details = $"Process account: {Environment.UserDomainName}\\{Environment.UserName}\r\n"
+            + $"Running elevated: {new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)}\r\n"
+            + MappingDescription(path);
+        lock (gate)
+        {
+            context = details;
+            if (candidates is { } previous)
+                foreach (var image in previous.Images)
+                    cached[image] = previous.ImageSizes.TryGetValue(image, out var size) ? size : null;
+        }
     }
 
     public void Operation(string description, string location)
@@ -48,6 +65,7 @@ internal sealed class FolderScanProgress
         lock (gate)
         {
             cached.Remove(file);
+            candidates = null;
             imagesChecked++;
             if (belowMinimum) { tooSmall++; return; }
             images.Add(file);
@@ -57,16 +75,20 @@ internal sealed class FolderScanProgress
 
     public void UseCachedImages(IEnumerable<CatalogImage> candidates)
     {
-        lock (gate)
-            foreach (var image in candidates)
-                if (image.Dimensions is Size size) cached[image.Path] = size;
+        foreach (var image in candidates)
+            if (image.Dimensions is Size size)
+                lock (gate)
+                {
+                    cached[image.Path] = size;
+                    this.candidates = null;
+                }
     }
 
     public void Error(string location, string step, Exception exception, bool imageError = false)
     {
         lock (gate)
         {
-            if (imageError) { cached.Remove(location); unreadable++; imagesChecked++; }
+            if (imageError) { cached.Remove(location); candidates = null; unreadable++; imagesChecked++; }
             else folderErrors++;
             if (issues.Count < 20) issues.Add($"{step}: {location}\r\n{DescribeError(exception)}");
         }
@@ -87,16 +109,13 @@ internal sealed class FolderScanProgress
             if (tooSmall > 0) summary += $"; {tooSmall:N0} below minimum size";
             if (unreadable > 0) summary += $"; {unreadable:N0} unreadable";
             if (folderErrors > 0) summary += $"; {folderErrors:N0} folder error(s)";
-            if (scanning) summary = $"Scanning: {images.Count + cached.Count:N0} images; {foldersChecked:N0} folders checked";
+            if (scanning) summary = $"Scanning: {candidates?.Images.Length ?? images.Count + cached.Count:N0} images; {foldersChecked:N0} folders checked";
             else if (!rootAccessible) summary = "Cannot read folder; open Folder details";
 
             var details = new StringBuilder();
             details.AppendLine($"Folder: {path}");
             details.AppendLine($"Checked: {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}");
-            details.AppendLine($"Process account: {Environment.UserDomainName}\\{Environment.UserName}");
-            using (var identity = WindowsIdentity.GetCurrent())
-                details.AppendLine($"Running elevated: {new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)}");
-            details.AppendLine(MappingDescription(path));
+            details.AppendLine(context);
             details.AppendLine($"Status: {(scanning ? rootAccessible ? "Accessible; still scanning" : "Still scanning; availability not yet confirmed" : rootAccessible ? folderErrors > 0 ? "Accessible with folder errors" : "Accessible" : "Unavailable")}");
             details.AppendLine($"Root folder enumeration: {(rootAccessible ? "Succeeded" : scanning ? "Not yet confirmed" : "Failed")}");
             details.AppendLine($"Include subfolders: {recursive}");
@@ -116,14 +135,21 @@ internal sealed class FolderScanProgress
                 details.AppendLine("\r\nErrors (first 20):");
                 details.AppendLine(string.Join("\r\n\r\n", issues));
             }
-            var snapshotSizes = new Dictionary<string, Size>(sizes, StringComparer.OrdinalIgnoreCase);
-            if (scanning)
-                foreach (var image in cached)
-                    if (image.Value is Size size) snapshotSizes[image.Key] = size;
-            return new(path, rootAccessible, scanning ? images.Concat(cached.Keys).ToArray() : images.ToArray(), summary)
+            if (!scanning || candidates == null)
             {
-                ImageSizes = snapshotSizes,
-                IsScanning = scanning, HasWarnings = folderErrors > 0, Diagnostics = details.ToString()
+                var snapshotSizes = new Dictionary<string, Size>(sizes, StringComparer.OrdinalIgnoreCase);
+                if (scanning)
+                    foreach (var image in cached)
+                        if (image.Value is Size size) snapshotSizes[image.Key] = size;
+                candidates = new(path, rootAccessible, scanning ? images.Concat(cached.Keys).ToArray() : images.ToArray(), summary)
+                {
+                    ImageSizes = snapshotSizes
+                };
+            }
+            return candidates with
+            {
+                Available = rootAccessible, Detail = summary, IsScanning = scanning,
+                HasWarnings = folderErrors > 0, Diagnostics = details.ToString()
             };
         }
     }

@@ -65,7 +65,7 @@ internal static class SelfTests
             File.WriteAllText(localSource, "wallpaper bytes");
             Check(!WallpaperStaging.NeedsCopy(localSource) && WallpaperStaging.NeedsCopy(@"\\server\share\image.png")
                 && WallpaperStaging.NeedsCopy(@"\\?\UNC\server\share\image.png"), "Classify local and UNC paths for staging");
-            var stagedImage = staging.Copy(localSource);
+            var stagedImage = staging.CopyAsync(localSource).GetAwaiter().GetResult();
             Check(File.ReadAllText(stagedImage) == "wallpaper bytes" && new WallpaperStaging(stagingDirectory).OriginalPath(stagedImage, "any monitor") == localSource,
                 "Keep the local image bytes and recover its original path after restart");
             File.SetLastWriteTimeUtc(stagedImage, DateTime.UtcNow.AddHours(-2));
@@ -145,6 +145,67 @@ internal static class SelfTests
             Check(compositeStaging.PrepareForWindowsAsync(localJpeg, Color.Black).GetAwaiter().GetResult() == localJpeg,
                 "A local JPEG goes to Windows unchanged");
             compositeStaging.Discard(forWindows);
+            var rgb = Path.Combine(compositeFixtures, "opaque.png");
+            using (var bitmap = new Bitmap(101, 57, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(bitmap))
+                {
+                    g.Clear(Color.DarkOrange);
+                    g.FillRectangle(Brushes.MidnightBlue, 0, 0, 101, 30);
+                }
+                bitmap.Save(rgb, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            // GDI+ adds colour and resolution chunks. Make an untagged RGB fixture.
+            var tagged = File.ReadAllBytes(rgb);
+            using (var stream = new MemoryStream(tagged))
+                Check(!PngHeader.IsPlainRgb(stream), "Colour-tagged PNGs keep the original rendering path");
+            var dataOffset = 33;
+            while (!tagged.AsSpan(dataOffset + 4, 4).SequenceEqual("IDAT"u8))
+                dataOffset += 12 + System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(tagged.AsSpan(dataOffset));
+            File.WriteAllBytes(rgb, [.. tagged[..33], .. tagged[dataOffset..]]);
+            using (var stream = File.OpenRead(rgb))
+                Check(PngHeader.IsPlainRgb(stream) && stream.Position == 0 && PngHeader.Dimensions(stream) == new Size(101, 57),
+                    "Read an opaque PNG header without consuming the stream for conversion");
+            using (var stream = File.OpenRead(seeThrough))
+                Check(!PngHeader.IsPlainRgb(stream), "Transparency always goes through background compositing");
+            var badHeader = File.ReadAllBytes(rgb);
+            badHeader[18] ^= 1;
+            using (var stream = new MemoryStream(badHeader))
+                Check(PngHeader.Dimensions(stream) == null, "Reject damaged PNG header CRC");
+            using (var stream = new MemoryStream(File.ReadAllBytes(rgb)[..^12]))
+                Check(PngHeader.Dimensions(stream) == null, "Reject incomplete PNG without end marker");
+            var opaqueJpeg = compositeStaging.PrepareForWindowsAsync(rgb, Color.White).GetAwaiter().GetResult();
+            Check(File.ReadAllBytes(opaqueJpeg).AsSpan().IndexOf("Exif\0\0"u8) < 0,
+                "The fast JPEG encoder writes pixels without EXIF metadata");
+            using (var converted = new Bitmap(opaqueJpeg))
+                Check(converted.Size == new Size(101, 57) && Near(converted.GetPixel(6, 8), Color.MidnightBlue)
+                    && Near(converted.GetPixel(80, 48), Color.DarkOrange) && !converted.PropertyIdList.Contains(0x0112),
+                    "Fast RGB conversion preserves odd-width bitmap stride, orientation and colours");
+            compositeStaging.Discard(opaqueJpeg);
+            var rgbMonitor = new WallpaperMonitor("rgb", 101, 57);
+            var rgbSpan = compositeStaging.ComposeAsync([new(rgbMonitor, rgb)], WallpaperFit.Fit, Color.White).GetAwaiter().GetResult();
+            using (var converted = new Bitmap(rgbSpan))
+                Check(converted.Size == new Size(101, 57) && Near(converted.GetPixel(6, 8), Color.MidnightBlue)
+                    && Near(converted.GetPixel(80, 48), Color.DarkOrange), "A 1:1 RGB composite preserves both rows and orientation");
+            compositeStaging.Discard(rgbSpan);
+            var beforeCancel = Directory.GetFiles(stagingDirectory).Length;
+            var cancelled = new CancellationToken(true);
+            foreach (var task in new[] { compositeStaging.PrepareForWindowsAsync(rgb, Color.Black, owner: cancelled),
+                compositeStaging.ComposeAsync([new(leftMonitor, rgb)], WallpaperFit.Fit, Color.Black, owner: cancelled) })
+            {
+                try { task.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+                Check(task.IsCanceled && Directory.GetFiles(stagingDirectory).Length == beforeCancel && File.Exists(rgb),
+                    "Cancelled preparation leaves no staged file or sidecar and preserves originals");
+            }
+            Check(!TrayApplication.CanApplyDirect(WallpaperFit.Fit, 0, 2)
+                && !TrayApplication.CanApplyDirect(WallpaperFit.Span, 1, 2)
+                && TrayApplication.CanApplyDirect(WallpaperFit.Span, 2, 2)
+                && TrayApplication.CanApplyDirect(WallpaperFit.Fit, 1, 2),
+                "Only change desktop position for a usable selection that preserves protected monitors");
+            Check(TrayApplication.LeadTime(30, 0.3) == TimeSpan.FromSeconds(3)
+                && TrayApplication.LeadTime(10, 25) == TimeSpan.FromSeconds(9)
+                && TrayApplication.LeadTime(300, 30) == TimeSpan.FromSeconds(30),
+                "Preparation lead adapts to slow reads and stays within the rotation interval");
             var fitFile = Path.Combine(temporary, "fit-preference");
             var fitPreference = new FitPreference(fitFile);
             Check(fitPreference.Resolve(WallpaperFit.Span) == WallpaperFit.Fill && fitPreference.Resolve(WallpaperFit.Fit) == WallpaperFit.Fit
@@ -298,6 +359,38 @@ internal static class SelfTests
 
             var catalogPath = Path.Combine(temporary, "test-images.db");
             var catalog = new ImageCatalog(catalogPath);
+            var thumbRoot = Directory.CreateDirectory(Path.Combine(temporary, "thumbnail-policy")).FullName;
+            var thumbDir = Directory.CreateDirectory(Path.Combine(thumbRoot, ".imageviewer-thumbnails")).FullName;
+            var thumbPath = Path.Combine(thumbDir, "preview.png");
+            File.Copy(Path.Combine(sizes, "exact.png"), thumbPath);
+            Check(FolderScanner.Scan(thumbRoot, true, catalog: catalog, skipThumbnailFolders: false).Images.Single() == thumbPath
+                && FolderScanner.Scan(thumbRoot, true, catalog: catalog).Images.Length == 0
+                && catalog.Load(thumbRoot)[thumbPath].ArchivedAt == null
+                && FolderScanner.Scan(thumbDir, true).Images.Single() == thumbPath,
+                "Skipping generated thumbnails respects explicit roots and leaves excluded catalog entries intact");
+            var recheck = new FolderScanner(work => Task.FromResult(work()), catalog);
+            var checkFolder = new Settings { Folders = [thumbDir] };
+            FolderResult ValidateFolder() => recheck.ScanAsync(checkFolder, filterMonitors, false).GetAwaiter().GetResult().Single();
+            Check(ValidateFolder().Images.Length == 1, "Valid thumbnail root can be explicitly selected");
+            var originalPng = File.ReadAllBytes(thumbPath);
+            File.WriteAllBytes(thumbPath, [.. originalPng[..33], .. new byte[24], .. originalPng[^12..]]);
+            recheck.ReportDecodeFailure(thumbPath);
+            recheck.RequestRefresh();
+            var rejected = ValidateFolder();
+            Check(rejected.Images.Length == 0 && rejected.Diagnostics.Contains(thumbPath) && recheck.FailedDecodes.Contains(thumbPath),
+                "A decode failure forces full validation even with intact PNG header and end marker");
+            File.WriteAllBytes(thumbPath, originalPng);
+            recheck.RequestRefresh();
+            Check(ValidateFolder().Images.Length == 1 && !recheck.FailedDecodes.Contains(thumbPath),
+                "Repaired images return to rotation after successful validation");
+            var cachedProgress = new FolderScanProgress(thumbRoot, true);
+            cachedProgress.ImageChecked(thumbPath, new Size(100, 80));
+            var originalSnapshot = cachedProgress.Snapshot(true);
+            var repeatedSnapshot = cachedProgress.Snapshot(true);
+            cachedProgress.ImageChecked("more", new Size(1, 1));
+            Check(originalSnapshot.Images == repeatedSnapshot.Images && originalSnapshot.ImageSizes == repeatedSnapshot.ImageSizes
+                && cachedProgress.Snapshot(true).Images.Length == 2 && originalSnapshot.Images.Length == 1,
+                "Unchanged progress shares immutable candidates and new images invalidate them");
             FolderScanner.Scan(sizes, true, catalog: catalog);
             var reopened = new ImageCatalog(catalogPath);
             var exactPath = Path.Combine(sizes, "exact.png");
@@ -376,6 +469,8 @@ internal static class SelfTests
             FolderResult[] PollFolders() => multiFolderScanner.ScanAsync(multiFolderSettings, filterMonitors, waitForProgress: false).GetAwaiter().GetResult();
 
             var starting = PollFolders();
+            Check(multiFolderScanner.NextPollUtc(starting) == clock.Now.UtcDateTime.AddSeconds(5)
+                && multiFolderScanner.NextPollUtc([]) == DateTime.MaxValue, "Only active scans need short progress polls");
             Check(starting.All(folder => folder.IsScanning && folder.Detail == "Scanning…") && scanJobs.Count == 2,
                 "New folder scans show progress before reporting an image count");
             scanJobs[0].SetResult(completedScan);
@@ -402,6 +497,8 @@ internal static class SelfTests
             scanJobs[1].SetResult(emptyScan);
             scanJobs[2].SetResult(new FolderResult(sizes, true, [], "0 images"));
             var finished = PollFolders();
+            Check(multiFolderScanner.NextPollUtc(finished) == clock.Now.UtcDateTime.AddSeconds(30),
+                "Completed folders sleep until the next refresh deadline");
             Check(!finished[0].IsScanning && finished[0].Detail == "0 images" && finished[1] == emptyScan,
                 "A completed refresh can replace the last count with a confirmed zero");
 
@@ -490,6 +587,9 @@ internal static class SelfTests
             Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Image size", "Rotation", "System tray", "Accent colour" }),
                 "Show five settings pages with file locations first");
             var waitForIdleBox = (CheckBox)form.Controls.Find(nameof(Settings.WaitForIdleInput), true).Single();
+            var skipThumbnails = (CheckBox)form.Controls.Find(nameof(Settings.SkipThumbnailFolders), true).Single();
+            Check(skipThumbnails.Checked, "Skip generated thumbnail folders by default");
+            skipThumbnails.Checked = false;
             Check(waitForIdleBox.Checked && waitForIdleBox.Parent?.Parent?.Parent == tabs.TabPages[2], "Waiting for no input is on by default and lives on the Rotation page");
             Check(form.Controls.Find("IntervalSeconds", true).Single().Parent?.Parent?.Parent == tabs.TabPages[2], "The change interval is on the Rotation page");
             var idleSecondsInput = (NumericUpDown)form.Controls.Find(nameof(Settings.IdleSeconds), true).Single();
@@ -534,6 +634,7 @@ internal static class SelfTests
             saveButton.PerformClick();
             Check(saved?.MinimumWidthPercent == 50 && saved.MinimumHeightPercent == 75, "Save edited width and height percentages from settings window");
             Check(saved?.MissingImageRetentionDays == 14, "Save the edited archive period from the settings window");
+            Check(saved?.SkipThumbnailFolders == false, "Save the option to scan thumbnail folders");
             Check(saved?.WaitForIdleInput == false, "Save turning off the wait for no input");
             Check(saved?.IdleSeconds == 90, "Save the edited no-input wait in seconds");
             Check(saved?.Folders.Count == 2 && saved.DisabledFolders.SequenceEqual([@"\\server\photos"]) && saved.EnabledFolders.SequenceEqual([temporary]),

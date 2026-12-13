@@ -38,6 +38,8 @@ Click **Add folder…** to pick a folder from a tree of your drives, Pictures, D
 
 Each folder has a tickbox. Untick it to stop using its images without removing it from the list, and tick it again to bring them back. This takes effect immediately, without **Save settings**, and leaves the current wallpapers in place until the next change.
 
+**Skip .imageviewer-thumbnails folders** is on by default, including after an upgrade. It skips these generated preview folders during recursive scans. A thumbnail folder you add directly is always scanned. Untick the option and save to include them all.
+
 Folders load in the background, so a slow share never freezes the window. A slow scan shows as **Scanning**. If a folder can't be read, or some of its subfolders have errors, the tray icon turns into an amber circle. Select a folder and click **Folder details…** (or double-click its row) to see a diagnostic report, including the exact paths and Windows error codes for any failures. **Copy details** copies it for troubleshooting.
 
 Network locations use your signed-in Windows credentials, so set up share access in Windows first. Images on network shares are copied to a local staging folder before they are applied. If a share times out, that monitor keeps its current wallpaper.
@@ -53,6 +55,8 @@ Set a minimum **Width (%)** and **Height (%)** relative to the monitor that rece
 ![Rotation tab](docs/screenshots/settings-rotation.png)
 
 Choose how often the wallpapers change, in seconds (minimum 10).
+
+The app prepares images shortly before the next change, allowing extra time for slower folders. **Change now** uses the current collection first and requests a background refresh afterwards. If the collection has too few images, the app checks again as the refresh finds more.
 
 **Wait until there has been no keyboard or mouse input for … seconds** is on by default, with a 30-second wait. When a change is due, the app holds it until you have stopped typing and moving the mouse for that long. Untick it to change on schedule regardless of input, or type a different number of seconds. **Change now** and the tray icon's change action always happen straight away.
 

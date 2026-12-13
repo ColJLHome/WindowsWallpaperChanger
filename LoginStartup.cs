@@ -14,7 +14,7 @@ internal sealed class LoginStartup
         this.registryPath = registryPath;
         this.command = command ?? BuildCommand(Environment.ProcessPath
             ?? throw new InvalidOperationException("Windows could not find this application's executable."),
-            System.Reflection.Assembly.GetEntryAssembly()?.Location);
+            Environment.GetCommandLineArgs().FirstOrDefault());
     }
 
     internal static string BuildCommand(string executable, string? assembly)
@@ -23,7 +23,9 @@ internal sealed class LoginStartup
         if (string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase))
         {
             if (string.IsNullOrWhiteSpace(assembly)) throw new InvalidOperationException("Could not find the application DLL for startup.");
-            command += $" \"{assembly}\"";
+            // When launched through dotnet, the first managed argument names the
+            // DLL. A single-file executable needs only its process path.
+            command += $" \"{Path.GetFullPath(assembly)}\"";
         }
         return command + " --startup";
     }

@@ -5,6 +5,8 @@ internal sealed class WallpaperStaging(string directory)
     private const string CompositeHeader = "#composite";
     private static readonly TimeSpan PreparationTimeout = TimeSpan.FromSeconds(15);
     private readonly SemaphoreSlim copySlots = new(2, 2);
+    // Overlap network transfers, but only hold one full-size decoded image at a time.
+    private readonly SemaphoreSlim renderSlot = new(1, 1);
 
     internal static bool NeedsCopy(string path)
     {
@@ -20,41 +22,50 @@ internal sealed class WallpaperStaging(string directory)
         return drive is DriveType.Network or DriveType.NoRootDirectory or DriveType.Unknown;
     }
 
-    public Task<string> PrepareAsync(string source, TimeSpan? timeout = null) =>
-        WithTimeoutAsync(cancellation => PrepareCoreAsync(source, cancellation), source, timeout);
-
     // A local file for Windows to show on one monitor. Windows decodes a PNG
     // several times more slowly than a JPEG and re-encodes every wallpaper as
     // JPEG anyway, so other formats are converted to a full-size JPEG here.
-    public Task<string> PrepareForWindowsAsync(string source, Color background, TimeSpan? timeout = null)
+    public Task<string> PrepareForWindowsAsync(string source, Color background, TimeSpan? timeout = null, CancellationToken owner = default)
     {
-        if (IsJpeg(source)) return PrepareAsync(source, timeout);
+        if (IsJpeg(source)) return WithTimeoutAsync(token => PrepareCoreAsync(source, token), source, timeout, owner);
         return WithTimeoutAsync(async cancellation =>
         {
-            var data = await ReadAsync(source, cancellation).ConfigureAwait(false);
-            cancellation.ThrowIfCancellationRequested();
-            Directory.CreateDirectory(directory);
-            var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".jpg");
+            var data = NeedsCopy(source) ? await ReadNetworkAsync(source, cancellation).ConfigureAwait(false) : null;
+            await renderSlot.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
-                WallpaperComposer.Transcode(data, path, background);
-                File.WriteAllText(path + ".source", source);
-                return path;
+                cancellation.ThrowIfCancellationRequested();
+                using Stream input = data == null ? File.OpenRead(source) : new MemoryStream(data, writable: false);
+                Directory.CreateDirectory(directory);
+                var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".jpg");
+                try
+                {
+                    try { WallpaperComposer.Transcode(input, path, background, cancellation); }
+                    catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException)
+                    {
+                        throw new WallpaperDecodeException(source, ex);
+                    }
+                    cancellation.ThrowIfCancellationRequested();
+                    File.WriteAllText(path + ".source", source);
+                    return path;
+                }
+                catch
+                {
+                    Discard(path);
+                    throw;
+                }
             }
-            catch
-            {
-                Discard(path);
-                throw;
-            }
-        }, source, timeout);
+            finally { renderSlot.Release(); }
+        }, source, timeout, owner);
     }
 
     private static bool IsJpeg(string path) => Path.GetExtension(path).ToLowerInvariant() is ".jpg" or ".jpeg";
 
-    // Reads every source image, renders one spanned wallpaper and records which
-    // original image each monitor shows. The result is a local, staged file.
+    // Prefetch network sources, then stream local images one at a time as
+    // the composite is drawn. No network read holds the renderer.
     // A composite prepared ahead of time can pass a longer timeout for slow network reads.
-    public Task<string> ComposeAsync(IReadOnlyList<CompositePart> parts, WallpaperFit fit, Color background, TimeSpan? timeout = null) =>
+    public Task<string> ComposeAsync(IReadOnlyList<CompositePart> parts, WallpaperFit fit, Color background,
+        TimeSpan? timeout = null, CancellationToken owner = default) =>
         WithTimeoutAsync(async cancellation =>
         {
             var loaded = await Task.WhenAll(parts.Select(async part =>
@@ -62,15 +73,22 @@ internal sealed class WallpaperStaging(string directory)
                 if (part.Crop != null) return part;
                 var read = part.ReadFrom ?? part.Source;
                 if (part.Kept && string.IsNullOrEmpty(read)) return part;
-                try { return part with { Image = await ReadAsync(read, cancellation).ConfigureAwait(false) }; }
-                catch (Exception ex) when (part.Kept && ex is IOException or UnauthorizedAccessException) { return part; }
+                if (!NeedsCopy(read)) return part;
+                try { return part with { Image = await ReadNetworkAsync(read, cancellation).ConfigureAwait(false) }; }
+                catch (Exception ex) when (part.Kept && ex is IOException or UnauthorizedAccessException)
+                {
+                    return part with { ReadFrom = "" };
+                }
             })).ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".jpg");
             try
             {
-                WallpaperComposer.Render(path, loaded, fit, background);
+                await renderSlot.WaitAsync(cancellation).ConfigureAwait(false);
+                try { WallpaperComposer.Render(path, loaded, fit, background, cancellation); }
+                finally { renderSlot.Release(); }
+                cancellation.ThrowIfCancellationRequested();
                 var bounds = WallpaperComposer.VirtualBounds(parts.Select(part => part.Monitor));
                 File.WriteAllLines(path + ".source", parts.Select(part => string.Join('\t', part.Monitor.Id, Format(part.Monitor.Bounds), part.Source))
                     .Prepend($"{CompositeHeader}\t{Format(bounds)}"));
@@ -81,26 +99,26 @@ internal sealed class WallpaperStaging(string directory)
                 Discard(path);
                 throw;
             }
-        }, null, timeout);
+        }, null, timeout, owner);
 
-    private async Task<string> WithTimeoutAsync(Func<CancellationToken, Task<string>> work, string? source, TimeSpan? timeout = null)
+    private async Task<string> WithTimeoutAsync(Func<CancellationToken, Task<string>> work, string? source, TimeSpan? timeout, CancellationToken owner)
     {
-        using var queueCancellation = new CancellationTokenSource();
+        using var queueCancellation = CancellationTokenSource.CreateLinkedTokenSource(owner);
         var cancellation = queueCancellation.Token;
-        var preparation = Task.Run(() => work(cancellation));
-        try { return await preparation.WaitAsync(timeout ?? PreparationTimeout).ConfigureAwait(false); }
-        catch (TimeoutException)
+        var preparation = Task.Run(() => work(cancellation), cancellation);
+        try { return await preparation.WaitAsync(timeout ?? PreparationTimeout, owner).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
             queueCancellation.Cancel();
             // Windows may leave a disconnected share read blocked beyond our timeout.
             _ = DiscardLateCopyAsync(preparation, source);
+            if (ex is OperationCanceledException) throw;
             throw new IOException("The network file took too long to prepare. The current wallpaper was kept.");
         }
     }
 
-    private async Task<byte[]> ReadAsync(string source, CancellationToken cancellation)
+    private async Task<byte[]> ReadNetworkAsync(string source, CancellationToken cancellation)
     {
-        if (!NeedsCopy(source)) return await File.ReadAllBytesAsync(source, cancellation).ConfigureAwait(false);
         await copySlots.WaitAsync(cancellation).ConfigureAwait(false);
         try { return await File.ReadAllBytesAsync(source, cancellation).ConfigureAwait(false); }
         finally { copySlots.Release(); }
@@ -113,7 +131,7 @@ internal sealed class WallpaperStaging(string directory)
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            return Copy(source);
+            return await CopyAsync(source, cancellation).ConfigureAwait(false);
         }
         finally { copySlots.Release(); }
     }
@@ -128,7 +146,7 @@ internal sealed class WallpaperStaging(string directory)
         catch (Exception) { } // A timed-out copy has no result to use.
     }
 
-    internal string Copy(string source)
+    internal async Task<string> CopyAsync(string source, CancellationToken cancellation = default)
     {
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + Path.GetExtension(source));
@@ -136,7 +154,7 @@ internal sealed class WallpaperStaging(string directory)
         {
             using (var input = File.OpenRead(source))
             using (var output = File.Create(path))
-                input.CopyTo(output);
+                await input.CopyToAsync(output, cancellation).ConfigureAwait(false);
             File.WriteAllText(path + ".source", source);
             return path;
         }

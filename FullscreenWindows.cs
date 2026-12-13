@@ -13,7 +13,7 @@ internal static class FullscreenWindows
         var covered = new HashSet<string>();
         if (!EnumWindows((window, _) =>
         {
-            if (!TryGetAppBounds(window, out var bounds)) return true;
+            if (!TryGetAppBounds(window, out var bounds, monitors)) return true;
             foreach (var monitor in monitors)
                 if (Covers(bounds, monitor.Bounds)) covered.Add(monitor.Id);
             return true;
@@ -21,10 +21,22 @@ internal static class FullscreenWindows
         return covered;
     }
 
-    internal static bool TryGetAppBounds(IntPtr window, out Rectangle bounds)
+    internal static bool TryGetAppBounds(IntPtr window, out Rectangle bounds, IReadOnlyList<WallpaperMonitor>? monitors = null)
     {
         bounds = Rectangle.Empty;
         if (!IsWindowVisible(window) || IsIconic(window)) return false;
+        // Most windows are too small. Only look up style, class and virtual
+        // desktop visibility for windows that could actually cover a monitor.
+        // DWM reports physical pixels without the invisible resize border.
+        if (DwmGetBounds(window, 9, out var rect, Marshal.SizeOf<MonitorRect>()) != 0
+            && !GetWindowRect(window, out rect)) return false;
+        var area = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        if (monitors != null)
+        {
+            var index = 0;
+            while (index < monitors.Count && !Covers(area, monitors[index].Bounds)) index++;
+            if (index == monitors.Count) return false;
+        }
         // Layered, click-through overlays (cursor highlights, HUDs, etc.) can
         // span the whole desktop without representing a fullscreen application.
         const long clickThroughOverlay = 0x00080000L | 0x00000020L; // WS_EX_LAYERED | WS_EX_TRANSPARENT
@@ -34,11 +46,7 @@ internal static class FullscreenWindows
         GetClassName(window, className, className.Capacity);
         if (className.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return false;
         if (DwmGetCloaked(window, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
-        // DWM bounds exclude the invisible resize border and use physical pixels,
-        // matching IDesktopWallpaper monitor rectangles on mixed-DPI desktops.
-        if (DwmGetBounds(window, 9, out var rect, Marshal.SizeOf<MonitorRect>()) != 0
-            && !GetWindowRect(window, out rect)) return false;
-        bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        bounds = area;
         return true;
     }
 
