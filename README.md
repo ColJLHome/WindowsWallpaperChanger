@@ -44,6 +44,16 @@ Folders load in the background, so a slow share never freezes the window. A slow
 
 Network locations use your signed-in Windows credentials, so set up share access in Windows first. Images on network shares are copied to a local staging folder before they are applied. If a share times out, that monitor keeps its current wallpaper.
 
+### Lock screen
+
+![Lock screen tab](docs/screenshots/settings-lock-screen.png)
+
+The lock screen has its own list of folders, separate from your desktop wallpapers. Add folders here the same way as under **File locations**, then click **Save settings**. The app picks a new picture when it starts, each time you unlock the computer, and whenever you click **Change lock screen now**. It never shows the same picture twice in a row.
+
+Windows also shows the lock screen picture behind the sign-in screen, unless **Show the lock screen background picture on the sign-in screen** is turned off in Windows Settings > Personalization > Lock screen. If your lock screen is set to Windows spotlight and the app's pictures don't appear, change **Personalize your lock screen** to **Picture**.
+
+**Include subfolders**, **Skip .imageviewer-thumbnails folders** and the **Image size** minimums apply to these folders too, with sizes measured against your main monitor. Leave the list empty, or untick every folder, to stop changing the lock screen. The last picture stays until you choose another in Windows.
+
 ### Image size
 
 ![Image size tab](docs/screenshots/settings-image-size.png)
@@ -93,6 +103,7 @@ The thumbnails at the top of the settings window show the current wallpaper on e
 - Monitors are rediscovered at every change, and connecting a monitor or changing its resolution triggers a rescan.
 - Only one copy runs per Windows session.
 - Settings are saved in `%LOCALAPPDATA%\WallpaperChanger\settings.json`. A SQLite catalog (`images.db`) in the same folder remembers image sizes so rescans are quick. Images that disappear are kept in the catalog for the number of days set by **Keep missing images**, so a briefly unavailable share doesn't lose its history. Cleanup only removes catalog entries, never your files.
+- The lock screen uses the Windows [LockScreen API](https://learn.microsoft.com/en-us/uwp/api/windows.system.userprofile.lockscreen). It doesn't need administrator rights, but a work or school policy that fixes the lock screen picture overrides it.
 - The app uses the Windows [IDesktopWallpaper API](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-idesktopwallpaper). Run at login uses your account's [Run registry key](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys).
 
 ### Folder diagnostics from the command line
@@ -131,7 +142,7 @@ if ($test.ExitCode -ne 0) { throw 'Self-test failed' }
 Get-Content "$env:TEMP\WallpaperChanger-self-test.txt"
 ```
 
-The self-test covers folder scanning, image selection, monitor enumeration and settings-window rendering. It doesn't change your wallpaper or saved settings. Real wallpaper changes and network disconnects still need a manual check.
+The self-test covers folder scanning, image selection, monitor enumeration and settings-window rendering. It doesn't change your wallpaper, lock screen or saved settings. Real wallpaper changes and network disconnects still need a manual check.
 
 ### Screenshots
 

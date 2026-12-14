@@ -29,6 +29,12 @@ internal sealed class Settings
     public List<string> DisabledFolders { get; set; } = [];
     [JsonIgnore]
     public IReadOnlyList<string> EnabledFolders => Folders.Where(folder => !DisabledFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)).ToList();
+    // A separate collection for the lock screen, which Windows also shows behind
+    // the sign-in screen. Empty leaves the lock screen to Windows.
+    public List<string> LockScreenFolders { get; set; } = [];
+    public List<string> DisabledLockScreenFolders { get; set; } = [];
+    [JsonIgnore]
+    public IReadOnlyList<string> EnabledLockScreenFolders => LockScreenFolders.Where(folder => !DisabledLockScreenFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)).ToList();
     public int IntervalSeconds { get; set; } = 300;
     // Hold automatic changes until the keyboard and mouse have been left alone for a while.
     public bool WaitForIdleInput { get; set; } = true;
@@ -45,6 +51,15 @@ internal sealed class Settings
     public bool MinimizeToTray { get; set; }
     public AccentColourMode AccentColour { get; set; } = AccentColourMode.FollowWallpaper;
 
+    // The lock-screen collection, scanned like the desktop one with the same filters.
+    public Settings ForLockScreen()
+    {
+        var copy = (Settings)MemberwiseClone();
+        copy.Folders = LockScreenFolders;
+        copy.DisabledFolders = DisabledLockScreenFolders;
+        return copy;
+    }
+
     public static string DirectoryPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WallpaperChanger");
     public static string FilePath => Path.Combine(DirectoryPath, "settings.json");
 
@@ -54,6 +69,8 @@ internal sealed class Settings
         var settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new();
         settings.Folders = (settings.Folders ?? []).Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         settings.DisabledFolders = (settings.DisabledFolders ?? []).Where(p => settings.Folders.Contains(p, StringComparer.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        settings.LockScreenFolders = (settings.LockScreenFolders ?? []).Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        settings.DisabledLockScreenFolders = (settings.DisabledLockScreenFolders ?? []).Where(p => settings.LockScreenFolders.Contains(p, StringComparer.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         settings.IntervalSeconds = Math.Clamp(settings.IntervalSeconds, 10, 604800);
         settings.IdleSeconds = Math.Clamp(settings.IdleSeconds, InputIdle.MinimumSeconds, InputIdle.MaximumSeconds);
         settings.MinimumWidthPercent = Math.Clamp(settings.MinimumWidthPercent, 0, MaximumSizePercent);

@@ -19,6 +19,11 @@ internal static class Program
             DocScreenshots.Run(Path.GetFullPath(args[1]));
             return;
         }
+        if (args.Length == 2 && args[0] == "--set-lock-screen")
+        {
+            LockScreenImage.Set(Path.GetFullPath(args[1]));
+            return;
+        }
         if (args.Length == 3 && args[0] == "--diagnose-folder")
         {
             var settings = Settings.Load();

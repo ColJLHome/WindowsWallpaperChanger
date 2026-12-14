@@ -19,7 +19,7 @@ internal static class DocScreenshots
             var forest = Landscape(Path.Combine(work, "forest.png"), Color.FromArgb(120, 170, 190), Color.FromArgb(214, 226, 200), Color.FromArgb(38, 70, 52), 2);
 
             string[] folders = [@"D:\Pictures\Wallpapers", @"\\nas\photos\Landscapes", @"E:\Photography\Travel"];
-            var settings = new Settings { Folders = [.. folders], DisabledFolders = [folders[2]], MinimumWidthPercent = 50, MinimumHeightPercent = 50 };
+            var settings = new Settings { Folders = [.. folders], DisabledFolders = [folders[2]], LockScreenFolders = [@"D:\Pictures\Lock screen"], MinimumWidthPercent = 50, MinimumHeightPercent = 50 };
             using var icon = TrayIcons.Create(false);
             using var form = new SettingsForm(settings, _ => { }, () => { }, icon, new LoginStartup(@"Software\WallpaperChanger\Screenshots\NotRegistered", "screenshots"));
             form.ShowInForeground();
@@ -29,6 +29,8 @@ internal static class DocScreenshots
                 new FolderResult(folders[1], true, [], "1,114 images"),
                 new FolderResult(folders[2], true, [], "642 images")
             ]);
+            form.UpdateLockScreenStatus($"Lock screen: Misty harbour.jpg • Changed at {new DateTime(2026, 1, 1, 8, 55, 0):t} • Changes each time you unlock",
+                [new FolderResult(@"D:\Pictures\Lock screen", true, [], "86 images")]);
             form.ShowWallpapers(
             [
                 new("Monitor 1", new Size(2560, 1440), @"D:\Pictures\Wallpapers\Dawn over the lake.jpg", dawn),

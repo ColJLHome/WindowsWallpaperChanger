@@ -572,7 +572,7 @@ internal static class SelfTests
             using var warning = TrayIcons.Create(true);
             Check(normal.Handle != IntPtr.Zero && warning.Handle != IntPtr.Zero, "Create both tray icons");
             Settings? saved = null;
-            using var form = new SettingsForm(new Settings { Folders = [temporary, @"\\server\photos"], MinimumWidthPercent = 100, MinimumHeightPercent = 80 }, updated => saved = updated, () => { }, normal, loginStartup);
+            using var form = new SettingsForm(new Settings { Folders = [temporary, @"\\server\photos"], LockScreenFolders = [@"\\server\lock"], MinimumWidthPercent = 100, MinimumHeightPercent = 80 }, updated => saved = updated, () => { }, normal, loginStartup);
             form.UpdateStatus("2 monitors • 120 images • Every 300 seconds", [FolderScanner.Scan(temporary, true)]);
             form.ShowInForeground();
             Application.DoEvents();
@@ -584,20 +584,20 @@ internal static class SelfTests
             form.ShowInForeground();
             Check(form.Visible, "Reopen hidden settings window from tray");
             var tabs = form.Controls[0].Controls.OfType<TabControl>().Single();
-            Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Image size", "Rotation", "System tray", "Accent colour" }),
-                "Show five settings pages with file locations first");
+            Check(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "File locations", "Lock screen", "Image size", "Rotation", "System tray", "Accent colour" }),
+                "Show six settings pages with file locations then lock screen first");
             var waitForIdleBox = (CheckBox)form.Controls.Find(nameof(Settings.WaitForIdleInput), true).Single();
             var skipThumbnails = (CheckBox)form.Controls.Find(nameof(Settings.SkipThumbnailFolders), true).Single();
             Check(skipThumbnails.Checked, "Skip generated thumbnail folders by default");
             skipThumbnails.Checked = false;
-            Check(waitForIdleBox.Checked && waitForIdleBox.Parent?.Parent?.Parent == tabs.TabPages[2], "Waiting for no input is on by default and lives on the Rotation page");
-            Check(form.Controls.Find("IntervalSeconds", true).Single().Parent?.Parent?.Parent == tabs.TabPages[2], "The change interval is on the Rotation page");
+            Check(waitForIdleBox.Checked && waitForIdleBox.Parent?.Parent?.Parent == tabs.TabPages[3], "Waiting for no input is on by default and lives on the Rotation page");
+            Check(form.Controls.Find("IntervalSeconds", true).Single().Parent?.Parent?.Parent == tabs.TabPages[3], "The change interval is on the Rotation page");
             var idleSecondsInput = (NumericUpDown)form.Controls.Find(nameof(Settings.IdleSeconds), true).Single();
             Check(idleSecondsInput.Value == 30 && idleSecondsInput.Enabled, "The no-input wait defaults to 30 seconds and can be edited");
             idleSecondsInput.Value = 90;
             waitForIdleBox.Checked = false;
             Check(!idleSecondsInput.Enabled, "The no-input seconds box is greyed out while the wait is off");
-            tabs.SelectedIndex = 3;
+            tabs.SelectedIndex = 4;
             var startupButton = (Button)form.Controls.Find("RunAtLogin", true).Single();
             Check(startupButton.Text == "Run at login: Off", "Show disabled login startup state");
             startupButton.PerformClick();
@@ -627,6 +627,19 @@ internal static class SelfTests
             form.FolderEnabledChanged = null;
             Check(folderRows.Items[1].SubItems[1].Text.StartsWith("Off"), "Unticking a folder marks it as not used");
             Check(toggled == (@"\\server\photos", false), "Unticking a folder applies it without waiting for Save settings");
+            var lockRows = form.Controls.Find("LockScreenFolderList", true).OfType<ListView>().Single();
+            Check(lockRows != folderRows && lockRows.Items.Count == 1 && lockRows.Items[0].Text == @"\\server\lock", "Show the lock screen folders in their own list");
+            Check(lockRows.Parent?.Parent?.Parent == tabs.TabPages[1], "The lock screen folders are on the Lock screen page");
+            tabs.SelectedIndex = 1;
+            Application.DoEvents();
+            (string Path, bool Enabled)? lockToggled = null;
+            form.LockScreenFolderEnabledChanged = (path, enabled) => lockToggled = (path, enabled);
+            lockRows.Items[0].Checked = false;
+            form.LockScreenFolderEnabledChanged = null;
+            tabs.SelectedIndex = 4;
+            Check(lockToggled == (@"\\server\lock", false) && toggled == (@"\\server\photos", false), "Unticking a lock screen folder applies it on its own");
+            form.UpdateLockScreenStatus("Lock screen: lake.jpg", [new FolderResult(@"\\server\lock", true, [], "12 images")]);
+            Check(form.Controls.Find("LockScreenStatus", true).Single().Text == "Lock screen: lake.jpg", "Show the lock screen status");
             minimizeToTray.Checked = true;
             MinimizeWindow(form);
             Check(form.Visible && form.WindowState == FormWindowState.Minimized, "Unsaved minimize changes leave taskbar behavior in effect");
@@ -639,6 +652,9 @@ internal static class SelfTests
             Check(saved?.IdleSeconds == 90, "Save the edited no-input wait in seconds");
             Check(saved?.Folders.Count == 2 && saved.DisabledFolders.SequenceEqual([@"\\server\photos"]) && saved.EnabledFolders.SequenceEqual([temporary]),
                 "Save unticked folders as disabled and keep them out of the scanned folders");
+            Check(saved?.LockScreenFolders.SequenceEqual([@"\\server\lock"]) == true && saved.DisabledLockScreenFolders.Count == 1 && saved.EnabledLockScreenFolders.Count == 0
+                && saved.ForLockScreen().EnabledFolders.Count == 0 && saved.ForLockScreen().MinimumWidthPercent == 50,
+                "Save the lock screen folders separately and scan them with the shared filters");
             var savedTrayActions = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(saved));
             Check(savedTrayActions?.TraySingleClick == TrayClickAction.OpenSettings && savedTrayActions.TrayDoubleClick == TrayClickAction.DoNothing,
                 "Save and reload the selected tray click actions");
@@ -653,7 +669,7 @@ internal static class SelfTests
             MinimizeWindow(form);
             Check(!form.Visible, "Minimize hides settings when minimize to tray is enabled");
             form.ShowInForeground();
-            Check(form.Visible && form.WindowState == FormWindowState.Maximized && tabs.SelectedIndex == 3,
+            Check(form.Visible && form.WindowState == FormWindowState.Maximized && tabs.SelectedIndex == 4,
                 "Reopening from the tray restores the selected page and maximized window");
             form.WindowState = FormWindowState.Normal;
             minimizeToTray.Checked = false;

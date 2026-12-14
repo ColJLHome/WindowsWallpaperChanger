@@ -14,7 +14,9 @@ internal sealed class SettingsForm : Form
         public override string ToString() => Label;
     }
 
-    private readonly ListView folderList = new() { View = View.Details, FullRowSelect = true, MultiSelect = true, CheckBoxes = true, Name = "FolderList", Dock = DockStyle.Fill, HideSelection = false, ShowItemToolTips = true };
+    private readonly FolderListEditor folderList;
+    private readonly FolderListEditor lockScreenFolders;
+    private readonly Label lockScreenStatus = new() { Name = "LockScreenStatus", AutoSize = true, ForeColor = SettingsAppearance.Muted, Margin = new Padding(0, 12, 0, 0), MaximumSize = new Size(760, 0) };
     private readonly NumericUpDown interval = new() { Minimum = 10, Maximum = 604800, Width = 120, ThousandsSeparator = true };
     private readonly NumericUpDown minimumWidth = new() { Name = "MinimumWidthPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
     private readonly NumericUpDown minimumHeight = new() { Name = "MinimumHeightPercent", Maximum = Settings.MaximumSizePercent, Width = 110, ThousandsSeparator = true };
@@ -37,19 +39,14 @@ internal sealed class SettingsForm : Form
         Anchor = AnchorStyles.Left, Width = 280, Margin = new Padding(0)
     };
     private readonly Label status = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = SettingsAppearance.Muted, Margin = Padding.Empty };
-    private readonly Label emptyState = new() { Text = "Your collection starts here.\nAdd a folder or a network location below.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = SettingsAppearance.Muted, BackColor = SettingsAppearance.Sunken };
     private readonly Label sizeExample = SettingsAppearance.Copy("");
     private readonly NowShowingPanel nowShowing = new();
     private int wallpaperVersion;
-    private const string FolderOffText = "Off — not used for wallpapers";
-    private bool suppressDoubleClickCheck;
-    private readonly Button removeFolders;
-    private readonly Button folderDetails;
     private readonly LoginStartup loginStartup;
     private readonly Button loginButton;
     private readonly Action<Settings> save;
 
-    public SettingsForm(Settings settings, Action<Settings> save, Action change, Icon icon, LoginStartup? loginStartup = null)
+    public SettingsForm(Settings settings, Action<Settings> save, Action change, Icon icon, LoginStartup? loginStartup = null, Action? changeLockScreen = null)
     {
         this.save = save;
         this.loginStartup = loginStartup ?? new LoginStartup();
@@ -79,59 +76,16 @@ internal sealed class SettingsForm : Form
         var tabs = new ThemedTabControl { Dock = DockStyle.Fill, Margin = Padding.Empty, AccessibleName = "Settings pages" };
         SettingsAppearance.AddRow(layout, tabs, SizeType.Percent, 100);
         var collection = AddSettingsPage(tabs, "File locations");
+        var lockScreen = AddSettingsPage(tabs, "Lock screen");
         var imageSize = AddSettingsPage(tabs, "Image size");
         var rotation = AddSettingsPage(tabs, "Rotation");
         var systemTray = AddSettingsPage(tabs, "System tray");
         var accentPage = AddSettingsPage(tabs, "Accent colour");
-        folderList.Columns.Add("Folder", 330);
-        folderList.Columns.Add("Images / availability", 230);
-        folderList.BackColor = SettingsAppearance.Sunken;
-        folderList.ForeColor = SettingsAppearance.Ink;
-        folderList.BorderStyle = BorderStyle.None;
-        folderList.Margin = Padding.Empty;
-        foreach (var folder in settings.Folders)
+        folderList = new FolderListEditor(collection, this, "FolderList", settings.Folders, settings.DisabledFolders,
+            "Your collection starts here.\nAdd a folder or a network location below.", "AddFolderLocation", "FolderDetails")
         {
-            var enabled = !settings.DisabledFolders.Contains(folder, StringComparer.OrdinalIgnoreCase);
-            folderList.Items.Add(new ListViewItem([folder, enabled ? "Checking…" : FolderOffText]) { Checked = enabled, ToolTipText = folder });
-        }
-        // A double-click on the row opens details; only a click on the tickbox itself should toggle it.
-        folderList.MouseDown += (_, e) => suppressDoubleClickCheck = e.Clicks > 1 && folderList.HitTest(e.Location).Location != ListViewHitTestLocations.StateImage;
-        folderList.MouseUp += (_, _) => suppressDoubleClickCheck = false;
-        folderList.ItemCheck += (_, e) => { if (suppressDoubleClickCheck) e.NewValue = e.CurrentValue; };
-        folderList.ItemChecked += (_, e) =>
-        {
-            ShowFolderState(e.Item);
-            UpdateCollectionState();
-            folderList.Invalidate();
-            FolderEnabledChanged?.Invoke(e.Item.Text, e.Item.Checked);
+            EnabledChanged = (path, enabled) => FolderEnabledChanged?.Invoke(path, enabled)
         };
-        var listSurface = new Panel { Dock = DockStyle.Fill, BackColor = SettingsAppearance.Sunken, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12), MinimumSize = new Size(0, 150) };
-        listSurface.Paint += (_, e) => { using var pen = new Pen(SettingsAppearance.Border); e.Graphics.DrawRectangle(pen, 0, 0, listSurface.Width - 1, listSurface.Height - 1); };
-        listSurface.Controls.Add(folderList);
-        listSurface.Controls.Add(emptyState);
-        SettingsAppearance.AddRow(collection, listSurface, SizeType.Percent, 100);
-        folderList.Resize += (_, _) =>
-        {
-            var available = folderList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth;
-            folderList.Columns[0].Width = Math.Max(140, available * 55 / 100);
-            folderList.Columns[1].Width = -2;
-        };
-        var folderButtons = SettingsAppearance.Flow();
-        var addFolder = Button("Add folder…", AddPath);
-        addFolder.Name = "AddFolderLocation";
-        folderButtons.Controls.Add(addFolder);
-        removeFolders = Button("Remove", () =>
-        {
-            foreach (ListViewItem item in folderList.SelectedItems) folderList.Items.Remove(item);
-            UpdateCollectionState();
-        });
-        removeFolders.AccessibleName = "Remove selected folders";
-        folderButtons.Controls.Add(removeFolders);
-        folderDetails = Button("Folder details…", ShowFolderDetails);
-        folderDetails.Name = "FolderDetails";
-        folderButtons.Controls.Add(folderDetails);
-        folderList.DoubleClick += (_, _) => ShowFolderDetails();
-        SettingsAppearance.AddRow(collection, folderButtons);
         recursive.Checked = settings.IncludeSubfolders;
         var subfolders = SettingsAppearance.Flow();
         subfolders.Margin = new Padding(0, 12, 0, 0);
@@ -148,8 +102,20 @@ internal sealed class SettingsForm : Form
         retention.Controls.Add(retentionDays);
         retention.Controls.Add(new Label { Text = "days", AutoSize = true, Padding = new Padding(0, 3, 0, 0), ForeColor = SettingsAppearance.Muted });
         SettingsAppearance.AddRow(collection, retention);
-        folderList.SelectedIndexChanged += (_, _) => UpdateCollectionState();
-        UpdateCollectionState();
+
+        var lockIntro = SettingsAppearance.Copy("Pictures for the lock screen and sign-in screen, kept apart from your desktop wallpapers. A new one is picked each time you unlock. Subfolder and image size settings are shared. Leave the list empty to let Windows choose.");
+        lockIntro.MaximumSize = new Size(760, 0);
+        lockIntro.Margin = new Padding(0, 0, 0, 12);
+        SettingsAppearance.AddRow(lockScreen, lockIntro);
+        lockScreenFolders = new FolderListEditor(lockScreen, this, "LockScreenFolderList", settings.LockScreenFolders, settings.DisabledLockScreenFolders,
+            "No lock screen folders yet.\nWindows keeps its own lock screen until you add one.", "AddLockScreenFolder", "LockScreenFolderDetails")
+        {
+            EnabledChanged = (path, enabled) => LockScreenFolderEnabledChanged?.Invoke(path, enabled)
+        };
+        var changeLock = Button("Change lock screen now", () => changeLockScreen?.Invoke());
+        changeLock.Name = "ChangeLockScreen";
+        lockScreenFolders.Buttons.Controls.Add(changeLock);
+        SettingsAppearance.AddRow(lockScreen, lockScreenStatus);
 
         SettingsAppearance.AddRow(imageSize, SettingsAppearance.Copy("Relative to the monitor, after shrinking larger images to fit."));
         var dimensions = new TableLayoutPanel { Anchor = AnchorStyles.Left, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, Margin = new Padding(0, 0, 0, 12) };
@@ -314,21 +280,6 @@ internal sealed class SettingsForm : Form
         }
     }
 
-    private void UpdateCollectionState()
-    {
-        emptyState.Visible = folderList.Items.Count == 0;
-        if (emptyState.Visible) emptyState.BringToFront();
-        removeFolders.Enabled = folderList.SelectedItems.Count > 0;
-        folderDetails.Enabled = folderList.SelectedItems.Count == 1 && folderList.SelectedItems[0].Tag is FolderResult;
-    }
-
-    private void ShowFolderDetails()
-    {
-        if (folderList.SelectedItems.Count != 1 || folderList.SelectedItems[0].Tag is not FolderResult result) return;
-        using var dialog = CreateFolderDetailsDialog(result, Font);
-        dialog.ShowDialog(this);
-    }
-
     internal static Form CreateFolderDetailsDialog(FolderResult result, Font font)
     {
         var dialog = new Form
@@ -371,6 +322,9 @@ internal sealed class SettingsForm : Form
     // Ticking or unticking a saved folder applies straight away, without Save settings.
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public Action<string, bool>? FolderEnabledChanged { get; set; }
+
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Action<string, bool>? LockScreenFolderEnabledChanged { get; set; }
 
     // The tray app supplies when the next change is due, for the countdown bar.
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -471,28 +425,7 @@ internal sealed class SettingsForm : Form
 
     private static Button Button(string text, Action click, bool primary = false) => SettingsAppearance.Button(text, click, primary);
 
-    private void AddPath()
-    {
-        using var dialog = CreatePathDialog(Font, folderList.Items.Cast<ListViewItem>().Select(item => item.Text));
-        if (dialog.ShowDialog(this) == DialogResult.OK) AddFolder(FolderPickerDialog.SelectedPath(dialog));
-    }
-
     internal static Form CreatePathDialog(Font font, IEnumerable<string>? existingFolders = null) => FolderPickerDialog.Create(font, existingFolders ?? []);
-
-    private void AddFolder(string path)
-    {
-        try
-        {
-            path = path.Trim().Trim('"');
-            if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Enter a full local path or UNC network path.");
-            path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-            if (folderList.Items.Cast<ListViewItem>().Any(item => string.Equals(item.Text, path, StringComparison.OrdinalIgnoreCase))) return;
-            folderList.Items.Add(new ListViewItem([path, "Save to check availability"]) { Checked = true, ToolTipText = path });
-            UpdateCollectionState();
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        { MessageBox.Show(this, ex.Message, "Invalid folder", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-    }
 
     private void Save()
     {
@@ -501,8 +434,10 @@ internal sealed class SettingsForm : Form
             status.Text = "Settings saved. Checking folders…";
             save(new Settings
             {
-                Folders = folderList.Items.Cast<ListViewItem>().Select(item => item.Text).ToList(),
-                DisabledFolders = folderList.Items.Cast<ListViewItem>().Where(item => !item.Checked).Select(item => item.Text).ToList(),
+                Folders = folderList.Folders,
+                DisabledFolders = folderList.DisabledFolders,
+                LockScreenFolders = lockScreenFolders.Folders,
+                DisabledLockScreenFolders = lockScreenFolders.DisabledFolders,
                 IntervalSeconds = (int)interval.Value,
                 WaitForIdleInput = waitForIdle.Checked,
                 IdleSeconds = (int)idleSeconds.Value,
@@ -529,36 +464,13 @@ internal sealed class SettingsForm : Form
     {
         if (IsDisposed) return;
         status.Text = text;
-        foreach (ListViewItem item in folderList.Items)
-        {
-            var result = folders.FirstOrDefault(f => string.Equals(f.Path, item.Text, StringComparison.OrdinalIgnoreCase));
-            if (result != null) item.Tag = result;
-            ShowFolderState(item);
-        }
-        UpdateCollectionState();
+        folderList.UpdateStatus(folders);
     }
 
-    // Unticked folders keep their last scan result so ticking them again restores it.
-    private void ShowFolderState(ListViewItem item)
+    public void UpdateLockScreenStatus(string text, FolderResult[] folders)
     {
-        if (!item.Checked)
-        {
-            item.SubItems[1].Text = FolderOffText;
-            item.ForeColor = SettingsAppearance.Muted;
-            item.ToolTipText = item.Text + Environment.NewLine + "Unticked, so its images are not used. Tick it to use them again.";
-        }
-        else if (item.Tag is FolderResult result)
-        {
-            item.SubItems[1].Text = result.IsScanning ? result.Detail : result.Available ? result.Detail : "Unavailable — " + result.Detail;
-            item.ForeColor = result.HasWarnings || (!result.Available && !result.IsScanning) ? SettingsAppearance.Warn
-                : result.IsScanning ? SettingsAppearance.Muted : SettingsAppearance.Good;
-            item.ToolTipText = item.Text + Environment.NewLine + result.Detail;
-        }
-        else if (item.SubItems[1].Text == FolderOffText)
-        {
-            item.SubItems[1].Text = "Checking…";
-            item.ForeColor = folderList.ForeColor;
-            item.ToolTipText = item.Text;
-        }
+        if (IsDisposed) return;
+        lockScreenStatus.Text = text;
+        lockScreenFolders.UpdateStatus(folders);
     }
 }

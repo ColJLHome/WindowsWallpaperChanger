@@ -45,10 +45,20 @@ internal sealed class TrayApplication : ApplicationContext
     private int settingsVersion;
     private string monitorSignature = "";
     public string Status { get; private set; } = "Checking wallpaper folders…";
+    // The lock screen has its own folders and scanner. A new picture is chosen
+    // at startup, each time the computer is unlocked, and on request.
+    private readonly FolderScanner lockScanner;
+    private FolderResult[] lockFolders = [];
+    private DateTime nextLockScan = DateTime.MinValue;
+    private bool lockScreenDue = true, lockScreenWorking, wasLocked;
+    private string? lockScreenSource;
+    private string lockScreenStatus = "";
 
     public TrayApplication()
     {
         scanner = new(catalog: catalog);
+        lockScanner = new(catalog: catalog);
+        wasLocked = ScreenVisibility.SessionState().Locked;
         string? loadError = null;
         try { settings = Settings.Load(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -107,10 +117,11 @@ internal sealed class TrayApplication : ApplicationContext
     {
         if (window == null || window.IsDisposed)
         {
-            window = new SettingsForm(settings, ApplySettings, RequestChange, normalIcon)
+            window = new SettingsForm(settings, ApplySettings, RequestChange, normalIcon, changeLockScreen: RequestLockScreenChange)
             {
                 Schedule = () => (nextChange, TimeSpan.FromSeconds(settings.IntervalSeconds)),
-                FolderEnabledChanged = SetFolderEnabled
+                FolderEnabledChanged = (path, enabled) => SetFolderEnabled(path, enabled, lockScreen: false),
+                LockScreenFolderEnabledChanged = (path, enabled) => SetFolderEnabled(path, enabled, lockScreen: true)
             };
             window.VisibleChanged += (_, _) => UpdatePriority();
             window.MonitorsRearranged += arrangement.Save;
@@ -126,6 +137,7 @@ internal sealed class TrayApplication : ApplicationContext
         }
         BackgroundPriority.Update(settingsVisible: true);
         window.UpdateStatus(Status, folders);
+        window.UpdateLockScreenStatus(lockScreenStatus, lockFolders);
         window.ShowInForeground();
         RefreshSettingsPreview();
     }
@@ -236,6 +248,10 @@ internal sealed class TrayApplication : ApplicationContext
         trayClickTimer.Stop();
         if (settings.MissingImageRetentionDays != updated.MissingImageRetentionDays)
             nextArchiveCleanup = DateTime.MinValue;
+        if (!settings.EnabledLockScreenFolders.SequenceEqual(updated.EnabledLockScreenFolders, StringComparer.OrdinalIgnoreCase))
+            lockScreenDue = true;
+        lockFolders = [];
+        nextLockScan = DateTime.MinValue;
         settings = updated;
         settingsVersion++;
         InvalidatePreparation();
@@ -250,13 +266,14 @@ internal sealed class TrayApplication : ApplicationContext
 
     // Applies one folder tickbox at once, leaving any other unsaved edits in the window alone.
     // Folders added in the window but not yet saved wait for Save settings.
-    private void SetFolderEnabled(string path, bool enabled)
+    private void SetFolderEnabled(string path, bool enabled, bool lockScreen)
     {
-        if (!settings.Folders.Contains(path, StringComparer.OrdinalIgnoreCase)) return;
-        if (settings.DisabledFolders.Contains(path, StringComparer.OrdinalIgnoreCase) != enabled) return;
+        if (!(lockScreen ? settings.LockScreenFolders : settings.Folders).Contains(path, StringComparer.OrdinalIgnoreCase)) return;
+        if ((lockScreen ? settings.DisabledLockScreenFolders : settings.DisabledFolders).Contains(path, StringComparer.OrdinalIgnoreCase) != enabled) return;
         var updated = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(settings))!;
-        updated.DisabledFolders.RemoveAll(folder => string.Equals(folder, path, StringComparison.OrdinalIgnoreCase));
-        if (!enabled) updated.DisabledFolders.Add(path);
+        var disabled = lockScreen ? updated.DisabledLockScreenFolders : updated.DisabledFolders;
+        disabled.RemoveAll(folder => string.Equals(folder, path, StringComparison.OrdinalIgnoreCase));
+        if (!enabled) disabled.Add(path);
         try { updated.Save(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -264,6 +281,15 @@ internal sealed class TrayApplication : ApplicationContext
             return;
         }
         settings = updated;
+        if (lockScreen)
+        {
+            settingsVersion++; // Drops lock screen work started from the old folder set.
+            lockFolders = lockFolders.Where(folder => updated.EnabledLockScreenFolders.Contains(folder.Path, StringComparer.OrdinalIgnoreCase)).ToArray();
+            lockScreenDue = true;
+            nextLockScan = DateTime.MinValue;
+            _ = UpdateLockScreenAsync();
+            return;
+        }
         var inUse = updated.EnabledFolders.ToHashSet(StringComparer.OrdinalIgnoreCase);
         folders = folders.Where(folder => inUse.Contains(folder.Path)).ToArray();
         settingsVersion++; // Drops any rotation prepared from the old folder set.
@@ -280,6 +306,13 @@ internal sealed class TrayApplication : ApplicationContext
         _ = TickAsync();
     }
 
+    private void RequestLockScreenChange()
+    {
+        lockScreenDue = true;
+        nextLockScan = DateTime.MinValue;
+        _ = UpdateLockScreenAsync();
+    }
+
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
         displaysChanged = true;
@@ -290,6 +323,14 @@ internal sealed class TrayApplication : ApplicationContext
     private void OnVisibilityChanged()
     {
         if (exiting) return;
+        // Pick the next lock screen picture once the current one has been seen.
+        var locked = ScreenVisibility.SessionState().Locked;
+        if (wasLocked && !locked && settings.EnabledLockScreenFolders.Count > 0)
+        {
+            lockScreenDue = true;
+            nextLockScan = DateTime.MinValue;
+        }
+        wasLocked = locked;
         retryAfter = DateTime.MinValue;
         // Wake on the UI message loop, outside the power/session notification.
         timer.Interval = 100;
@@ -310,6 +351,7 @@ internal sealed class TrayApplication : ApplicationContext
     {
         if (displaysChanged || manualChange) return DateTime.MinValue;
         var next = nextScan < nextArchiveCleanup ? nextScan : nextArchiveCleanup;
+        if (settings.EnabledLockScreenFolders.Count > 0 && nextLockScan < next) next = nextLockScan;
         if (settings.EnabledFolders.Count == 0) return next;
         var rotation = forceChange ? DateTime.MinValue : nextChange;
         if (!forceChange && knownMonitors.Count > 0 && preparedRotation == null && preparedFor != nextChange)
@@ -339,6 +381,7 @@ internal sealed class TrayApplication : ApplicationContext
                 archiveCleanup = Task.Run(() => catalog.DeleteExpired(DateTimeOffset.UtcNow, days));
                 nextArchiveCleanup = DateTime.UtcNow.AddHours(1);
             }
+            if (DateTime.UtcNow >= nextLockScan) _ = UpdateLockScreenAsync();
             var version = settingsVersion;
             // While input is holding a due rotation, only a fullscreen app can
             // make other monitors eligible. Avoid COM and topology work on each retry.
@@ -438,10 +481,101 @@ internal sealed class TrayApplication : ApplicationContext
         finally
         {
             busy = false;
+            if (!exiting) ScheduleTick();
+        }
+    }
+
+    private void ScheduleTick()
+    {
+        timer.Interval = (int)Math.Clamp(Math.Ceiling((NextWork() - DateTime.UtcNow).TotalMilliseconds), 1000, 3600000);
+        timer.Start();
+    }
+
+    // Scans the lock screen folders and, when due, sets a new lock screen picture.
+    // Runs beside desktop rotation, so a slow share for one cannot hold up the other.
+    private async Task UpdateLockScreenAsync()
+    {
+        if (lockScreenWorking || exiting) return;
+        var lockSettings = settings.ForLockScreen();
+        if (lockSettings.EnabledFolders.Count == 0)
+        {
+            lockFolders = [];
+            nextLockScan = DateTime.MaxValue;
+            lockScreenStatus = settings.LockScreenFolders.Count == 0
+                ? "Windows chooses the lock screen picture. Add a folder to use your own."
+                : "Tick at least one folder to use its pictures on the lock screen.";
+            window?.UpdateLockScreenStatus(lockScreenStatus, lockFolders);
+            return;
+        }
+        lockScreenWorking = true;
+        var version = settingsVersion;
+        try
+        {
+            if (knownMonitors.Count == 0)
+            {
+                using var desktop = new DesktopWallpaper();
+                ActiveMonitors(desktop);
+            }
+            // The lock screen fills the primary monitor, so image size limits use that one.
+            var primary = knownMonitors.Where(monitor => monitor.Bounds.Location == Point.Empty).Take(1).ToList();
+            if (primary.Count == 0) primary = knownMonitors.Take(1).ToList();
+            var results = await lockScanner.ScanAsync(lockSettings, primary, waitForProgress: false);
+            if (exiting || version != settingsVersion) return;
+            lockFolders = results;
+            nextLockScan = lockScanner.NextPollUtc(results);
+            var scanning = results.Any(folder => folder.IsScanning);
+            if (!lockScreenDue)
+            {
+                if (lockScreenStatus.Length == 0) lockScreenStatus = "Lock screen ready. A new picture is chosen each time you unlock the computer.";
+                return;
+            }
+            var candidates = results.SelectMany(folder => folder.Images).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(path => !deletedImages.Contains(path) && !lockScanner.FailedDecodes.Contains(path)).ToList();
+            if (candidates.Count > 1) candidates.RemoveAll(path => string.Equals(path, lockScreenSource, StringComparison.OrdinalIgnoreCase));
+            if (candidates.Count == 0)
+            {
+                lockScreenStatus = scanning ? "Scanning lock screen folders…" : "No qualifying pictures found in the lock screen folders.";
+                if (!scanning) lockScreenDue = false;
+                return;
+            }
+            var source = candidates[Random.Shared.Next(candidates.Count)];
+            string? file = null;
+            try
+            {
+                file = await staging.PrepareForWindowsAsync(source, Color.Black);
+                await Task.Run(() => LockScreenImage.Set(file));
+                lockScreenDue = false;
+                lockScreenSource = source;
+                lockScreenStatus = $"Lock screen: {Path.GetFileName(source)} • Changed at {DateTime.Now:t} • Changes each time you unlock";
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or WallpaperDecodeException)
+            {
+                // The picture left its folder or cannot be read. Choose again after a fresh scan.
+                if (ex is WallpaperDecodeException) lockScanner.ReportDecodeFailure(source);
+                else deletedImages.Add(source);
+                lockScanner.RequestRefresh();
+                nextLockScan = DateTime.UtcNow.AddSeconds(5);
+                lockScreenStatus = $"Skipped {Path.GetFileName(source)}: {ex.Message}";
+            }
+            finally
+            {
+                if (file != null && !string.Equals(file, source, StringComparison.OrdinalIgnoreCase)) staging.Discard(file);
+            }
+        }
+        catch (Exception ex)
+        {
+            lockScreenDue = false;
+            nextLockScan = DateTime.UtcNow.AddMinutes(1);
+            lockScreenStatus = "Could not set the lock screen picture: " + ex.Message;
+        }
+        finally
+        {
+            lockScreenWorking = false;
             if (!exiting)
             {
-                timer.Interval = (int)Math.Clamp(Math.Ceiling((NextWork() - DateTime.UtcNow).TotalMilliseconds), 1000, 3600000);
-                timer.Start();
+                var scanningCount = lockFolders.Count(folder => folder.IsScanning);
+                window?.UpdateLockScreenStatus(lockScreenStatus + (scanningCount > 0 ? $"  •  {scanningCount} folder(s) still scanning." : ""), lockFolders);
+                if (!busy) ScheduleTick();
             }
         }
     }
